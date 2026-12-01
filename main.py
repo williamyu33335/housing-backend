@@ -16,6 +16,11 @@ try:
 except Exception:  # noqa: BLE001
     data_layer = None
 
+try:
+    import amap as amap_client
+except Exception:  # noqa: BLE001
+    amap_client = None
+
 from listings_match import match_listings  # V8.6 房源匹配（纯函数，可脱库单测）
 import collect  # V9.1 匿名画像：纯函数，不依赖数据库
 
@@ -2138,6 +2143,29 @@ def api_collect_summary(days: int = 90, token: str = ""):
     if data_layer is None or not data_layer.enabled():
         return {"ok": False, "enabled": False, "detail": "数据库未配置"}
     return {"ok": True, "enabled": True, "days": days, **data_layer.profile_summary(days)}
+
+
+@app.get("/api/poi/around")
+def api_poi_around(lat: float, lng: float, radius: int = 1500,
+                   keywords: str = "", limit: int = 25):
+    """V9.5：选中房源后，把它周边的 POI 明细画到地图上。"""
+    if amap_client is None:
+        return {"ok": False, "items": [], "message": "高德模块未加载"}
+    items = amap_client.poi_around(lat, lng, radius=radius, keywords=keywords, limit=limit)
+    if items is None:
+        return {"ok": False, "items": [], "message": amap_client.last_error() or "高德没有返回数据"}
+    return {"ok": True, "items": items, "radius": radius}
+
+
+@app.get("/api/commute")
+def api_commute(from_lat: float, from_lng: float, to_lat: float, to_lng: float):
+    """V9.5：路网通勤（实时路况耗时），不是直线距离。"""
+    if amap_client is None:
+        return {"ok": False, "message": "高德模块未加载"}
+    route = amap_client.route_driving(from_lat, from_lng, to_lat, to_lng)
+    if route is None:
+        return {"ok": False, "message": amap_client.last_error() or "没有可用路线"}
+    return {"ok": True, **route, "source": "amap_driving"}
 
 
 @app.get("/api/health/db")

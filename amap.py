@@ -346,3 +346,70 @@ def district_centers(city_name: str) -> list[dict] | None:
                 out.append(d)
             return out
     return []
+
+
+# =====================================================================
+# V9.5 POI 周边明细 + 路网通勤
+# ---------------------------------------------------------------------
+# 和 poi_count 的区别：这两个要返回"点在哪"，前端要画到地图上。
+# 仍然遵守：没有 key / 超额 / 网络失败 → 返回 None，前端如实说"没取到"。
+# =====================================================================
+def poi_around(lat: float, lng: float, radius: int = 1500,
+               keywords: str = "", limit: int = 25) -> list[dict] | None:
+    """坐标半径内的 POI 明细（名称、类型、坐标、距离）。"""
+    if lat is None or lng is None:
+        globals()["_last_error"] = "坐标为空"
+        return None
+    payload = _http("place/around", {
+        "location": f"{lng:.6f},{lat:.6f}",
+        "keywords": keywords or "",
+        "radius": max(100, min(int(radius or 1500), 5000)),
+        "offset": max(1, min(int(limit or 25), 25)),
+        "page": 1,
+        "extensions": "base",
+        "sortrule": "distance",
+    })
+    if payload is None:
+        return None
+    out: list[dict] = []
+    for p in payload.get("pois") or []:
+        try:
+            loc = str(p.get("location") or "").split(",")
+            plng, plat = float(loc[0]), float(loc[1])
+        except (ValueError, IndexError):
+            continue
+        out.append({
+            "name": p.get("name"),
+            "type": p.get("type"),
+            "address": p.get("address"),
+            "lat": plat,
+            "lng": plng,
+            "distance": int(float(p.get("distance") or 0)),
+        })
+    return out
+
+
+def route_driving(from_lat: float, from_lng: float,
+                  to_lat: float, to_lng: float) -> dict | None:
+    """高德驾车路径规划（带实时路况的耗时）。返回米 / 秒。"""
+    payload = _http("direction/driving", {
+        "origin": f"{from_lng:.6f},{from_lat:.6f}",
+        "destination": f"{to_lng:.6f},{to_lat:.6f}",
+        "strategy": 0,
+        "extensions": "base",
+    })
+    if payload is None:
+        return None
+    paths = ((payload.get("route") or {}).get("paths") or [])
+    if not paths:
+        return None
+    p0 = paths[0]
+    try:
+        return {
+            "distance_m": int(float(p0.get("distance") or 0)),
+            "duration_s": int(float(p0.get("duration") or 0)),
+            "traffic_lights": int(float(p0.get("traffic_lights") or 0)),
+            "tolls": int(float(p0.get("tolls") or 0)),
+        }
+    except (TypeError, ValueError):
+        return None
