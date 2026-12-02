@@ -201,6 +201,8 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     feasible_count  INTEGER,
     result_state    TEXT
 );
+-- V10.0：登录用户的市场调研数据只关联内部数字 id（"u12"），不存用户名/手机号。
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS account_ref TEXT;
 CREATE INDEX IF NOT EXISTS idx_user_profiles_created ON user_profiles (created_at);
 CREATE INDEX IF NOT EXISTS idx_user_profiles_city ON user_profiles (city_code);
 CREATE INDEX IF NOT EXISTS idx_user_profiles_income ON user_profiles (income_band);
@@ -210,7 +212,8 @@ _COLUMNS = ["session_id", "kind", "app_version", "platform", "city_code", "city_
             "family_size", "income_earners", "career_type", "industry", "income_band",
             "income_mid", "expense_band", "savings_band", "house_total_wan",
             "house_price_band", "area_sqm", "rent_year", "loan_year", "down_strategy",
-            "risk_mode", "buy_car", "house_type", "feasible_count", "result_state"]
+            "risk_mode", "buy_car", "house_type", "feasible_count", "result_state",
+            "account_ref"]
 
 
 def save_profile(row: dict) -> bool:
@@ -278,3 +281,288 @@ def profile_summary(days: int = 90) -> dict:
                              f"FROM user_profiles {where} "
                              f"GROUP BY income_band ORDER BY avg_house_wan DESC", (days,)),
     }
+
+
+# =====================================================================
+# V10.0 账号 / 会话 / 消息
+# ---------------------------------------------------------------------
+# 三条底线：
+#   1. 只要「用户名 + 密码 + 昵称」，不要手机号、邮箱、真实姓名、身份证；
+#   2. 密码只存 PBKDF2 哈希（见 accounts.hash_password），永不存明文；
+#   3. 消息只存文本、楼层、时间，不存 IP / 设备号。
+# 表在第一次使用时自动建（幂等），部署时不用记得先跑迁移；
+# 需要手工建表的话，SQL 在 backend/sql/migrate_v10.0_accounts.sql。
+# =====================================================================
+_AUTH_READY = False
+
+_AUTH_DDL = """
+CREATE TABLE IF NOT EXISTS app_users (
+    id            BIGSERIAL PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    nickname      TEXT,
+    password_hash TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_login    TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS app_sessions (
+    token      TEXT PRIMARY KEY,
+    user_id    BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_app_sessions_user ON app_sessions (user_id);
+CREATE TABLE IF NOT EXISTS app_messages (
+    id         BIGSERIAL PRIMARY KEY,
+    thread     TEXT NOT NULL DEFAULT 'general',
+    user_id    BIGINT REFERENCES app_users(id) ON DELETE SET NULL,
+    from_name  TEXT,
+    text       TEXT NOT NULL,
+    client_id  TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_app_messages_thread ON app_messages (thread, id);
+"""
+
+
+def _ensure_auth(conn) -> None:
+    global _AUTH_READY
+    if _AUTH_READY:
+        return
+    with conn.cursor() as cur:
+        cur.execute(_AUTH_DDL)
+    _AUTH_READY = True
+
+
+def _user_row(r: dict) -> dict:
+    return {
+        "id": int(r["id"]),
+        "username": r["username"],
+        "nickname": r.get("nickname") or r["username"],
+        "created_at": r.get("created_at").isoformat() if r.get("created_at") else None,
+        "last_login": r.get("last_login").isoformat() if r.get("last_login") else None,
+    }
+
+
+def create_user(username: str, password_hash: str, nickname: str = "") -> dict | None:
+    """成功返回用户；用户名已存在返回 None（用 None 而不是抛异常，接口层好处理）。"""
+    if not enabled():
+        return None
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_users (username, nickname, password_hash)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (username) DO NOTHING
+                    RETURNING id, username, nickname, created_at, last_login
+                """, (username, nickname, password_hash))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return _user_row(dict(row))
+    finally:
+        conn.close()
+
+
+def find_user(username: str) -> dict | None:
+    if not enabled():
+        return None
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, username, nickname, password_hash, created_at, last_login
+                      FROM app_users WHERE username = %s
+                """, (str(username or "").strip(),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                out = _user_row(d)
+                out["password_hash"] = d["password_hash"]
+                return out
+    finally:
+        conn.close()
+
+
+def touch_login(user_id: int) -> None:
+    if not enabled():
+        return
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_users SET last_login = now() WHERE id = %s", (int(user_id),))
+    finally:
+        conn.close()
+
+
+def create_session(user_id: int, token: str) -> bool:
+    if not enabled():
+        return False
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO app_sessions (token, user_id) VALUES (%s, %s)",
+                            (token, int(user_id)))
+        return True
+    finally:
+        conn.close()
+
+
+def user_by_token(token: str) -> dict | None:
+    if not enabled() or not token:
+        return None
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT u.id, u.username, u.nickname, u.created_at, u.last_login
+                      FROM app_sessions s JOIN app_users u ON u.id = s.user_id
+                     WHERE s.token = %s
+                """, (str(token),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                cur.execute("UPDATE app_sessions SET last_seen = now() WHERE token = %s", (str(token),))
+                return _user_row(dict(row))
+    finally:
+        conn.close()
+
+
+def delete_session(token: str) -> None:
+    if not enabled() or not token:
+        return
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM app_sessions WHERE token = %s", (str(token),))
+    finally:
+        conn.close()
+
+
+def _msg_row(r: dict) -> dict:
+    return {
+        "id": int(r["id"]),
+        "thread": r["thread"],
+        "user_id": int(r["user_id"]) if r.get("user_id") is not None else None,
+        "from_name": r.get("from_name") or "匿名",
+        "text": r["text"],
+        "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+    }
+
+
+def list_messages(thread: str, after_id: int = 0, limit: int = 50) -> list[dict]:
+    if not enabled():
+        return []
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, thread, user_id, from_name, text, created_at
+                      FROM app_messages
+                     WHERE thread = %s AND id > %s
+                     ORDER BY id ASC
+                     LIMIT %s
+                """, (str(thread), int(after_id or 0), max(1, min(int(limit or 50), 200))))
+                return [_msg_row(dict(r)) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def add_message(thread: str, user_id: int | None, from_name: str, text: str,
+                client_id: str = "") -> dict | None:
+    if not enabled():
+        return None
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_messages (thread, user_id, from_name, text, client_id)
+                    VALUES (%s, %s, %s, %s, %s)
+                    RETURNING id, thread, user_id, from_name, text, created_at
+                """, (str(thread), user_id, from_name, text, client_id or None))
+                return _msg_row(dict(cur.fetchone()))
+    finally:
+        conn.close()
+
+
+def message_threads() -> list[dict]:
+    if not enabled():
+        return []
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT thread, count(*)::int AS n, max(created_at) AS last_at
+                      FROM app_messages GROUP BY thread ORDER BY last_at DESC
+                """)
+                return [{"thread": r["thread"], "n": int(r["n"]),
+                         "last_at": r["last_at"].isoformat() if r.get("last_at") else None}
+                        for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def update_password(user_id: int, password_hash: str) -> bool:
+    """改密码：只写新哈希；旧会话不主动踢（用户自己决定是否退出重登）。"""
+    if not enabled():
+        return False
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_users SET password_hash = %s WHERE id = %s",
+                            (password_hash, int(user_id)))
+                return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def update_nickname(user_id: int, nickname: str) -> bool:
+    """改昵称：只改展示名，不动用户名（用户名是登录凭据）。"""
+    if not enabled():
+        return False
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_users SET nickname = %s WHERE id = %s",
+                            (str(nickname)[:20], int(user_id)))
+                return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_user(username: str) -> bool:
+    """注销：删用户，会话与消息按外键级联/置空。用于"删除我的账号"这类功能。"""
+    if not enabled():
+        return False
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM app_users WHERE username = %s", (str(username),))
+                return cur.rowcount > 0
+    finally:
+        conn.close()

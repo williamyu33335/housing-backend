@@ -23,6 +23,7 @@ except Exception:  # noqa: BLE001
 
 from listings_match import match_listings  # V8.6 房源匹配（纯函数，可脱库单测）
 import collect  # V9.1 匿名画像：纯函数，不依赖数据库
+import accounts  # V10.0 账号密码哈希 / 用户名与消息校验（纯标准库）
 
 # =====================================================================
 # 🧭 V8.10 房源级周边设施（可选数据）
@@ -2117,12 +2118,20 @@ def api_collect_describe():
 
 
 @app.post("/api/collect")
-def api_collect(req: CollectRequest):
+def api_collect(req: CollectRequest, request: Request):
     payload_size = len(json.dumps({"p": req.params, "r": req.result}, ensure_ascii=False))
     if payload_size > 20000:
         raise HTTPException(status_code=413, detail="采集载荷过大（>20KB），已拒绝")
     meta = (req.meta.model_dump() if req.meta else {}) or {}
     row = collect.normalize(req.params, req.result, meta)
+    # V10.0：登录用户只关联内部数字 id（不存用户名），方便把"同一设备换机后"的
+    # 统计数据接起来；不等于实名，也不含任何联系方式。
+    try:
+        _u = _current_user(request)
+        if _u:
+            row["account_ref"] = "u%d" % int(_u["id"])
+    except Exception:  # noqa: BLE001
+        pass
     if not row.get("session_id"):
         raise HTTPException(status_code=400, detail="缺少合法的 session_id（8~64 位字母数字）")
     stored = False
@@ -2227,6 +2236,248 @@ def get_regions():
         except Exception as e:  # noqa: BLE001
             logging.warning("读取南宁片区失败：%s", e)
     return {"code": 200, "data": NANNING_REGIONS, "source": "fallback"}
+
+
+
+# =====================================================================
+# V10.0 账号 / 消息 / 隐私
+# ---------------------------------------------------------------------
+# 只做三件事：
+#   1. 用户名 + 密码（PBKDF2 哈希）注册登录，发会话 token；
+#   2. 公共频道消息：不同设备、不同账号之间能互相看见（跨设备聊天）；
+#   3. 把市场调研数据（职业/行业/收入区间/目标城市与预算）写进 user_profiles，
+#      登录用户只关联内部数字 id，不存用户名、不存手机号。
+# 没有数据库时：接口返回 503 并说明原因，不假装成功（本地开发友好）。
+# =====================================================================
+class RegisterBody(BaseModel):
+    username: str = Field(min_length=3, max_length=20)
+    password: str = Field(min_length=6, max_length=64)
+    nickname: str = Field(default="", max_length=20)
+
+
+class LoginBody(BaseModel):
+    username: str = Field(min_length=3, max_length=20)
+    password: str = Field(min_length=6, max_length=64)
+
+
+class MessageBody(BaseModel):
+    thread: str = Field(default="general", max_length=32)
+    text: str = Field(min_length=1, max_length=accounts.MAX_MESSAGE_LEN)
+    client_id: str = Field(default="", max_length=64)
+
+
+def _bearer(request: Request) -> str:
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return (request.headers.get("x-token") or "").strip()
+
+
+def _authorized(request: Request) -> tuple[dict | None, str]:
+    """返回 (user, token)。数据库不可用 / token 无效都返回 (None, token)。"""
+    token = _bearer(request)
+    if not token or not (data_layer and data_layer.enabled()):
+        return None, token
+    try:
+        return data_layer.user_by_token(token), token
+    except Exception as e:  # noqa: BLE001
+        logging.warning("会话校验失败：%s", e)
+        return None, token
+
+
+def _current_user(request: Request) -> dict | None:
+    return _authorized(request)[0]
+
+
+def _need_db():
+    if not (data_layer and data_layer.enabled()):
+        raise HTTPException(status_code=503,
+                            detail="账号功能需要数据库（DATABASE_URL 未配置或连不上）")
+
+
+# 很轻的防刷：同一个 token 2 秒一条、每分钟 30 条。内存计数，重启清零。
+_MSG_LAST: dict[str, float] = {}
+_MSG_BUCKET: dict[str, list[float]] = {}
+
+
+def _rate_limit(key: str) -> None:
+    now = time.time()
+    last = _MSG_LAST.get(key, 0)
+    if now - last < 2:
+        raise HTTPException(status_code=429, detail="发得太快了，喘口气再发")
+    bucket = [t for t in _MSG_BUCKET.get(key, []) if now - t < 60]
+    if len(bucket) >= 30:
+        raise HTTPException(status_code=429, detail="一分钟最多 30 条，先歇一会儿")
+    bucket.append(now)
+    _MSG_BUCKET[key] = bucket
+    _MSG_LAST[key] = now
+
+
+@app.post("/api/auth/register")
+def auth_register(body: RegisterBody):
+    _need_db()
+    username = body.username.strip()
+    if not accounts.valid_username(username):
+        raise HTTPException(status_code=400, detail="用户名只能 3~20 位字母、数字或下划线")
+    if len(body.password) < 6:
+        raise HTTPException(status_code=400, detail="密码至少 6 位")
+    if data_layer.find_user(username):
+        raise HTTPException(status_code=409, detail="这个用户名已经有人用了")
+    nickname = accounts.clean_nickname(body.nickname, username)
+    user = data_layer.create_user(username, accounts.hash_password(body.password), nickname)
+    if not user:
+        raise HTTPException(status_code=409, detail="这个用户名已经有人用了")
+    token = accounts.new_token()
+    data_layer.create_session(user["id"], token)
+    data_layer.touch_login(user["id"])
+    return {"ok": True, "token": token, "user": user}
+
+
+_LOGIN_BUCKET: dict[str, list[float]] = {}
+
+
+def _login_guard(username: str) -> None:
+    """登录防撞库：同一用户名一分钟最多 10 次。内存计数，重启清零。"""
+    now = time.time()
+    key = str(username or "").lower()
+    bucket = [t for t in _LOGIN_BUCKET.get(key, []) if now - t < 60]
+    if len(bucket) >= 10:
+        raise HTTPException(status_code=429, detail="尝试太频繁，歇一分钟再试")
+    bucket.append(now)
+    _LOGIN_BUCKET[key] = bucket
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginBody):
+    _need_db()
+    username = body.username.strip()
+    _login_guard(username)
+    row = data_layer.find_user(username)
+    if not row or not accounts.verify_password(body.password, row.get("password_hash", "")):
+        # 统一文案，不告诉对方"是用户名错还是密码错"（防撞库）
+        raise HTTPException(status_code=401, detail="用户名或密码不对")
+    token = accounts.new_token()
+    data_layer.create_session(row["id"], token)
+    data_layer.touch_login(row["id"])
+    user = {k: row[k] for k in ("id", "username", "nickname", "created_at", "last_login")}
+    return {"ok": True, "token": token, "user": user}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    _user, token = _authorized(request)
+    if token and data_layer and data_layer.enabled():
+        try:
+            data_layer.delete_session(token)
+        except Exception as e:  # noqa: BLE001
+            logging.warning("退出登录清理会话失败：%s", e)
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request):
+    user = _current_user(request)
+    if not user:
+        return {"ok": False, "user": None}
+    return {"ok": True, "user": user}
+
+
+@app.get("/api/messages/threads")
+def message_threads():
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "threads": [], "fallback": True,
+                "message": "数据库未连接，消息只在本机显示"}
+    try:
+        counts = {r["thread"]: r for r in data_layer.message_threads()}
+    except Exception as e:  # noqa: BLE001
+        logging.warning("读取消息频道失败：%s", e)
+        counts = {}
+    out = []
+    for key, label in accounts.PUBLIC_THREADS.items():
+        c = counts.get(key) or {}
+        out.append({"thread": key, "label": label, "n": int(c.get("n") or 0),
+                    "last_at": c.get("last_at")})
+    return {"ok": True, "threads": out}
+
+
+@app.get("/api/messages")
+def messages_get(thread: str = "general", after_id: int = 0, limit: int = 50):
+    if not accounts.valid_thread(thread):
+        raise HTTPException(status_code=400, detail="没有这个频道")
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "thread": thread, "items": [], "fallback": True,
+                "message": "数据库未连接，暂时收不到别人的消息"}
+    try:
+        items = data_layer.list_messages(thread, after_id=after_id, limit=limit)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("读取消息失败：%s", e)
+        return {"ok": False, "thread": thread, "items": [], "message": "读消息失败：" + str(e)}
+    return {"ok": True, "thread": thread, "items": items, "label": accounts.PUBLIC_THREADS[thread]}
+
+
+@app.post("/api/messages")
+def messages_post(body: MessageBody, request: Request):
+    user, token = _authorized(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="先登录再发言")
+    if not accounts.valid_thread(body.thread):
+        raise HTTPException(status_code=400, detail="没有这个频道")
+    text = accounts.clean_message(body.text)
+    if not text:
+        raise HTTPException(status_code=400, detail="消息不能是空的")
+    _rate_limit(token or user["username"])
+    if not (data_layer and data_layer.enabled()):
+        raise HTTPException(status_code=503, detail="数据库未连接，消息发不出去")
+    try:
+        msg = data_layer.add_message(body.thread, user["id"], user["nickname"], text, body.client_id)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("写消息失败：%s", e)
+        raise HTTPException(status_code=500, detail="消息没发出去，稍后再试")
+    return {"ok": True, "message": msg}
+
+
+class ProfilePatch(BaseModel):
+    nickname: str = Field(min_length=1, max_length=20)
+
+
+class PasswordBody(BaseModel):
+    old_password: str = Field(min_length=1, max_length=64)
+    new_password: str = Field(min_length=6, max_length=64)
+
+
+@app.post("/api/auth/password")
+def auth_change_password(body: PasswordBody, request: Request):
+    user = _current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="先登录")
+    _need_db()
+    row = data_layer.find_user(user["username"])
+    if not row or not accounts.verify_password(body.old_password, row.get("password_hash", "")):
+        raise HTTPException(status_code=401, detail="旧密码不对")
+    data_layer.update_password(user["id"], accounts.hash_password(body.new_password))
+    return {"ok": True}
+
+
+@app.patch("/api/auth/profile")
+def auth_patch_profile(body: ProfilePatch, request: Request):
+    user = _current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="先登录")
+    _need_db()
+    nick = accounts.clean_nickname(body.nickname, user["username"])
+    data_layer.update_nickname(user["id"], nick)
+    return {"ok": True, "user": {**user, "nickname": nick}}
+
+
+@app.delete("/api/auth/account")
+def auth_delete_account(request: Request):
+    """注销账号：删用户，会话级联删除；消息保留但把 from_id 置空（不许一键抹掉公共记录）。"""
+    user = _current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="先登录")
+    _need_db()
+    data_layer.delete_user(user["username"])
+    return {"ok": True}
 
 
 if __name__ == "__main__":
