@@ -2147,14 +2147,49 @@ def api_collect_summary(days: int = 90, token: str = ""):
 
 @app.get("/api/poi/around")
 def api_poi_around(lat: float, lng: float, radius: int = 1500,
-                   keywords: str = "", limit: int = 25):
-    """V9.5：选中房源后，把它周边的 POI 明细画到地图上。"""
+                   keywords: str = "", limit: int = 25,
+                   kinds: str = "", per_kind: int = 6):
+    """V9.8：选中房源后，把它周边的 POI 按类别返回（地铁/公交/学校/医院/…）。
+
+    以前是一次 keywords="" 的查询，返回的永远是最密集的餐饮、商场、生活服务，
+    用户问"最近的地铁多远"根本答不上来。现在每类单独问一次，再合并：
+      · 带 kinds=metro,bus,... 只取指定类别；
+      · 不带就取默认 12 类；
+      · 同时保留 items（平铺、按距离排序）给旧版前端兜底。
+    """
     if amap_client is None:
         return {"ok": False, "items": [], "message": "高德模块未加载"}
-    items = amap_client.poi_around(lat, lng, radius=radius, keywords=keywords, limit=limit)
-    if items is None:
+    if not hasattr(amap_client, "poi_around_multi"):
+        # 老版本 amap.py：退回单次查询，别让接口 500
+        items = amap_client.poi_around(lat, lng, radius=radius, keywords=keywords, limit=limit)
+        if items is None:
+            return {"ok": False, "items": [], "message": amap_client.last_error() or "高德没有返回数据"}
+        return {"ok": True, "items": items, "radius": radius, "legacy": True}
+
+    want = [k.strip() for k in str(kinds or "").split(",") if k.strip()]
+    multi = amap_client.poi_around_multi(lat, lng, kinds=want or None,
+                                         per_kind=max(1, min(int(per_kind or 6), 12)))
+    if multi is None:
         return {"ok": False, "items": [], "message": amap_client.last_error() or "高德没有返回数据"}
-    return {"ok": True, "items": items, "radius": radius}
+
+    flat, counts = [], {}
+    for k, d in (multi.get("by_kind") or {}).items():
+        counts[k] = {"label": d["label"], "n": d["n"], "near": d["near"],
+                     "count": len(d["items"])}
+        for it in d["items"]:
+            flat.append({**it, "kind": k, "kind_label": d["label"]})
+    flat.sort(key=lambda x: x.get("distance") or 0)
+    return {
+        "ok": True,
+        "radius": radius,
+        "kinds": multi.get("kinds"),
+        "by_kind": multi.get("by_kind"),
+        "counts": counts,
+        "items": flat,
+        "captured_at": multi.get("captured_at"),
+        "source": "amap_place_around",
+        "distance_note": "直线距离，不是步行时间",
+    }
 
 
 @app.get("/api/commute")

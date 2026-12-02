@@ -22,6 +22,7 @@ from __future__ import annotations
 
 # 2. 然后才是标准库
 import json
+import math
 import os
 import time
 import urllib.parse
@@ -41,15 +42,105 @@ try:
 except ImportError:      # pragma: no cover
     load_dotenv = None
 
-if load_dotenv is not None:
-    _env_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "密码", "gaode.env")
-    try:
-        load_dotenv(_env_file)
-    except Exception:    # noqa: BLE001
-        pass
+def _env_candidates() -> list[str]:
+    """key 文件的候选位置。
+
+    部署时用环境变量，本地用 密码/gaode.env。但"密码"目录到底在仓库根还是
+    backend/ 下，历史上两种都出现过（脚本从不同目录跑）。所以这里按优先级
+    全找一遍：找不到就继续用环境变量，绝不因为一个文件路径把服务拖垮。
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    return [
+        os.path.join(here, "密码", "gaode.env"),
+        os.path.join(root, "密码", "gaode.env"),
+        os.path.join(os.path.dirname(root), "密码", "gaode.env"),
+    ]
+
+
+def _load_env_files() -> None:
+    for p in _env_candidates():
+        if not os.path.exists(p):
+            continue
+        if load_dotenv is not None:
+            try:
+                load_dotenv(p, override=False)
+                continue
+            except Exception:    # noqa: BLE001
+                pass
+        # 没有 python-dotenv 也不影响：自己读一遍 KEY=VALUE
+        try:
+            with open(p, "r", encoding="utf-8-sig") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip().strip('"').strip("'")
+                    if k and k not in os.environ:
+                        os.environ[k] = v
+        except Exception:    # noqa: BLE001
+            pass
+
+
+_load_env_files()
+
+# =====================================================================
+# 🌏 坐标系：高德只认 GCJ-02，我们的库只存 WGS-84（V9.8 补齐）
+# ---------------------------------------------------------------------
+# 两张底图：Esri 卫星影像 = WGS-84，高德矢量 = GCJ-02（火星坐标）。
+# 规矩（和前端 15-coords.js 完全一致）：
+#   · 存储、接口入参、接口出参 → 一律 WGS-84；
+#   · 只有"发给高德的那一公里"是 GCJ-02。
+# 所以：进来先 wgs2gcj 再发请求，出去把 GCJ 转回 wgs 再返回。
+#
+# 以前不是这样：直接把 WGS 当 GCJ 发给高德，圆心偏 500 米，
+# "最近的地铁 780 米"其实是从 500 米外的圆心量的。用户一眼看出不对。
+# =====================================================================
+A_AXIS = 6378245.0
+EE = 0.00669342162296594323
+
+
+def _t_dlat(x: float, y: float) -> float:
+    r = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * math.sqrt(abs(x))
+    r += (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
+    r += (20.0 * math.sin(y * math.pi) + 40.0 * math.sin(y / 3.0 * math.pi)) * 2.0 / 3.0
+    r += (160.0 * math.sin(y / 12.0 * math.pi) + 320 * math.sin(y * math.pi / 30.0)) * 2.0 / 3.0
+    return r
+
+
+def _t_dlng(x: float, y: float) -> float:
+    r = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * math.sqrt(abs(x))
+    r += (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
+    r += (20.0 * math.sin(x * math.pi) + 40.0 * math.sin(x / 3.0 * math.pi)) * 2.0 / 3.0
+    r += (150.0 * math.sin(x / 12.0 * math.pi) + 300.0 * math.sin(x / 30.0 * math.pi)) * 2.0 / 3.0
+    return r
+
+
+def wgs2gcj(lat: float, lng: float) -> tuple[float, float]:
+    """WGS-84 → GCJ-02。给高德发请求之前必须调一次。"""
+    dlat = _t_dlat(lng - 105.0, lat - 35.0)
+    dlng = _t_dlng(lng - 105.0, lat - 35.0)
+    rad = lat / 180.0 * math.pi
+    magic = 1 - EE * math.sin(rad) ** 2
+    sq = math.sqrt(magic)
+    dlat = (dlat * 180.0) / ((A_AXIS * (1 - EE)) / (magic * sq) * math.pi)
+    dlng = (dlng * 180.0) / (A_AXIS / sq * math.cos(rad) * math.pi)
+    return lat + dlat, lng + dlng
+
+
+def gcj2wgs(lat: float, lng: float, iterations: int = 3) -> tuple[float, float]:
+    """GCJ-02 → WGS-84（迭代法，误差 < 1 米）。高德返回的坐标必须过这一道。"""
+    wlat, wlng = lat, lng
+    for _ in range(iterations):
+        glat, glng = wgs2gcj(wlat, wlng)
+        wlat -= (glat - lat)
+        wlng -= (glng - lng)
+    return wlat, wlng
+
 
 BASE = "https://restapi.amap.com/v3"
-DEFAULT_QPS_INTERVAL = 0.35          # 两次请求之间至少隔这么久
+DEFAULT_QPS_INTERVAL = 0.5           # 两次请求之间至少隔这么久（高德 QPS 3/s，留余量）
 DEFAULT_TTL_DAYS = 30                # 周边设施的缓存有效期
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -140,36 +231,49 @@ def _save_cache(path: str | None, cache: dict) -> None:
         pass    # 缓存写不进去不影响主流程
 
 
-def _http(path: str, params: dict) -> dict | None:
-    """发一次请求。任何失败都返回 None 并记下 last_error（人话）。"""
+def _http(path: str, params: dict, _retry: int = 2) -> dict | None:
+    """发一次请求。任何失败都返回 None 并记下 last_error（人话）。
+
+    V9.8：对"限速类"错误自动退避重试。高德的 CUQPS（10021）不是配额用完，
+    只是瞬间并发超了——批量采集时偶发，重试一次就好，不该让整个区变成空数据。
+    """
     global _last_error, _last_call_ts
     key = api_key()
     if not key:
         _last_error = "没有配置 AMAP_KEY（服务端起一个环境变量即可）"
         return None
 
-    gap = time.time() - _last_call_ts
-    if gap < DEFAULT_QPS_INTERVAL:
-        time.sleep(DEFAULT_QPS_INTERVAL - gap)
-    _last_call_ts = time.time()
-
     q = dict(params)
     q["key"] = key
     url = f"{BASE}/{path}?{urllib.parse.urlencode(q)}"
-    try:
-        with urllib.request.urlopen(url, timeout=10) as r:
-            payload = json.loads(r.read().decode("utf-8", "replace"))
-    except Exception as e:  # noqa: BLE001
-        _last_error = f"网络请求失败：{type(e).__name__}"
-        return None
 
-    if str(payload.get("status")) != "1":
+    for attempt in range(_retry + 1):
+        gap = time.time() - _last_call_ts
+        if gap < DEFAULT_QPS_INTERVAL:
+            time.sleep(DEFAULT_QPS_INTERVAL - gap)
+        _last_call_ts = time.time()
+        try:
+            with urllib.request.urlopen(url, timeout=10) as r:
+                payload = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as e:  # noqa: BLE001
+            _last_error = f"网络请求失败：{type(e).__name__}"
+            if attempt < _retry:
+                time.sleep(1.0 + attempt)
+                continue
+            return None
+
+        if str(payload.get("status")) == "1":
+            _last_error = None
+            return payload
+
         code = str(payload.get("infocode") or "")
         _last_error = ERRORS.get(code) or f"高德返回错误 {code}：{payload.get('info')}"
+        # 10004 请求过于频繁 / 10021 并发超限 —— 退避后重试
+        if code in ("10004", "10021") and attempt < _retry:
+            time.sleep(1.2 + attempt * 1.2)
+            continue
         return None
-
-    _last_error = None
-    return payload
+    return None
 
 
 def poi_count(lat: float, lng: float, keywords: str, radius: int = 1000,
@@ -185,7 +289,8 @@ def poi_count(lat: float, lng: float, keywords: str, radius: int = 1000,
         return None
 
     cache_path = _cache_path(cache_file)
-    ck = f"poi|{lat:.4f},{lng:.4f}|{keywords}|{radius}"
+    # 缓存键用 WGS（调用方口径），请求用 GCJ（高德口径）
+    ck = f"poi2|{lat:.4f},{lng:.4f}|{keywords}|{radius}"
     cache = _load_cache(cache_path) if use_cache else {}
     hit = cache.get(ck)
     if hit:
@@ -196,8 +301,9 @@ def poi_count(lat: float, lng: float, keywords: str, radius: int = 1000,
         except Exception:  # noqa: BLE001
             pass
 
+    glat, glng = wgs2gcj(lat, lng)
     payload = _http("place/around", {
-        "location": f"{lng:.6f},{lat:.6f}",
+        "location": f"{glng:.6f},{glat:.6f}",
         "keywords": keywords,
         "radius": radius,
         "offset": 1,        # 只要总数，不拉明细，省流量也省解析
@@ -241,13 +347,15 @@ def nearby_nearest(lat: float, lng: float, cache_file: str | None = None,
 
     和 poi_count 的区别：那个只要总数，这个要每类最近的一个 POI 的距离。
     为什么一次就够：高德 place/around 支持 sortrule=distance，第一页就是最近的。
+    入参 lat/lng 是 WGS-84，发给高德之前转 GCJ-02。
     任何一类没问到，整条返回 None——不允许"三类有数据、两类空着"混着用。
     """
     cats = categories or CATEGORIES
     out: dict[str, Any] = {}
+    glat, glng = wgs2gcj(lat, lng)
     for name, cfg in cats.items():
         payload = _http("place/around", {
-            "location": f"{lng:.6f},{lat:.6f}",
+            "location": f"{glng:.6f},{glat:.6f}",
             "keywords": cfg["keywords"],
             "radius": cfg["radius"],
             "offset": 25,
@@ -356,12 +464,16 @@ def district_centers(city_name: str) -> list[dict] | None:
 # =====================================================================
 def poi_around(lat: float, lng: float, radius: int = 1500,
                keywords: str = "", limit: int = 25) -> list[dict] | None:
-    """坐标半径内的 POI 明细（名称、类型、坐标、距离）。"""
+    """坐标半径内的 POI 明细（名称、类型、坐标、距离）。
+
+    入参 lat/lng 是 WGS-84；返回的坐标也已转回 WGS-84。
+    """
     if lat is None or lng is None:
         globals()["_last_error"] = "坐标为空"
         return None
+    glat, glng = wgs2gcj(lat, lng)
     payload = _http("place/around", {
-        "location": f"{lng:.6f},{lat:.6f}",
+        "location": f"{glng:.6f},{glat:.6f}",
         "keywords": keywords or "",
         "radius": max(100, min(int(radius or 1500), 5000)),
         "offset": max(1, min(int(limit or 25), 25)),
@@ -378,23 +490,167 @@ def poi_around(lat: float, lng: float, radius: int = 1500,
             plng, plat = float(loc[0]), float(loc[1])
         except (ValueError, IndexError):
             continue
+        wlat, wlng = gcj2wgs(plat, plng)
         out.append({
             "name": p.get("name"),
             "type": p.get("type"),
             "address": p.get("address"),
-            "lat": plat,
-            "lng": plng,
+            "lat": round(wlat, 6),
+            "lng": round(wlng, 6),
             "distance": int(float(p.get("distance") or 0)),
         })
     return out
 
 
+# =====================================================================
+# V9.8 周边 POI 分类明细（用户：只有餐饮/生活/商场三类，太少了）
+# ---------------------------------------------------------------------
+# 为什么要分类查：一次 keywords="" 的 place/around 只按距离返回最近的 25 个点，
+# 结果永远是"餐饮、商场、生活服务"——因为它们在市区里最密集。
+# 想回答"最近的地铁多远、最近的菜市场在哪"，只能每类单独问一次。
+#
+# 代价：一次详情页要 12 次调用。所以：
+#   · 有文件缓存（按坐标 4 位小数 + 类别，60 天）；
+#   · 在售楼盘的这批数据用 数据/fetch_project_pois.py 提前算好、随前端静态发布，
+#     手机上打开详情不需要等 Render 冷启动，也不需要每次烧配额。
+# =====================================================================
+POI_KINDS: dict[str, dict] = {
+    "metro": {"label": "地铁", "icon": "🚇", "color": "#38bdf8", "keywords": "地铁站", "radius": 2500},
+    "bus": {"label": "公交", "icon": "🚌", "color": "#60a5fa", "keywords": "公交站", "radius": 1200},
+    "school": {"label": "学校", "icon": "🏫", "color": "#fbbf24", "keywords": "学校", "radius": 2500},
+    "kindergarten": {"label": "幼儿园", "icon": "🧒", "color": "#fcd34d", "keywords": "幼儿园", "radius": 1500},
+    "hospital": {"label": "医院", "icon": "🏥", "color": "#f87171", "keywords": "医院", "radius": 3000},
+    "pharmacy": {"label": "药店", "icon": "💊", "color": "#fb7185", "keywords": "药店", "radius": 1200},
+    "mall": {"label": "商场", "icon": "🛍️", "color": "#a78bfa", "keywords": "购物中心", "radius": 3000},
+    "supermarket": {"label": "超市", "icon": "🛒", "color": "#c084fc", "keywords": "超市", "radius": 1500},
+    "market": {"label": "菜市场", "icon": "🥬", "color": "#4ade80", "keywords": "菜市场", "radius": 2000},
+    "park": {"label": "公园", "icon": "🌳", "color": "#34d399", "keywords": "公园", "radius": 2000},
+    "bank": {"label": "银行", "icon": "🏦", "color": "#22d3ee", "keywords": "银行", "radius": 1200},
+    "food": {"label": "餐饮", "icon": "🍜", "color": "#fb923c", "keywords": "美食街", "radius": 2500},
+}
+POI_CACHE_TTL_DAYS = 60
+
+
+def _poi_cache_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "数据", "amap_poi_cache.json")
+
+
+def _short_type(t: str) -> str:
+    """'交通设施服务;地铁站;地铁站' → '地铁站'（省一半体积）"""
+    parts = [x for x in str(t or "").split(";") if x]
+    return parts[-1] if parts else ""
+
+
+def poi_one_kind(lat: float, lng: float, kind: str, per_kind: int = 6,
+                 use_cache: bool = True, cache: dict | None = None) -> dict | None:
+    """某一类设施：最近的距离 + 窗口内总数 + 前几个点的坐标。
+
+    返回 None = 没问到（没 key / 超配额 / 网络断），和"问到了但是 0 个"必须分开。
+    """
+    cfg = POI_KINDS.get(kind)
+    if not cfg:
+        return None
+    # 缓存键用 WGS（调用方口径），请求用 GCJ（高德口径），出参再转回 WGS。
+    # 键前缀带 v2：V9.7 之前的缓存是"拿 WGS 当 GCJ 问"的结果，不能复用。
+    ck = "poiv2|%.4f,%.4f|%s|%d" % (lat, lng, kind, per_kind)
+    path = _poi_cache_path()
+    own_cache = cache is None
+    if own_cache:
+        cache = _load_cache(path)
+    if use_cache and ck in cache:
+        hit = cache[ck]
+        try:
+            at = datetime.fromisoformat(hit["at"])
+            if datetime.now(CN_TZ) - at < timedelta(days=POI_CACHE_TTL_DAYS):
+                return hit["data"]
+        except Exception:  # noqa: BLE001
+            pass
+
+    glat, glng = wgs2gcj(lat, lng)
+    payload = _http("place/around", {
+        "location": "%.6f,%.6f" % (glng, glat),
+        "keywords": cfg["keywords"],
+        "radius": cfg["radius"],
+        "offset": max(1, min(int(per_kind or 6), 25)),
+        "page": 1,
+        "extensions": "base",
+        "sortrule": "distance",
+    })
+    if payload is None:
+        return None
+
+    items = []
+    for p in payload.get("pois") or []:
+        loc = str(p.get("location") or "").split(",")
+        if len(loc) != 2:
+            continue
+        try:
+            plng, plat = float(loc[0]), float(loc[1])
+            dist = int(float(p.get("distance") or 0))
+        except (TypeError, ValueError):
+            continue
+        wlat, wlng = gcj2wgs(plat, plng)
+        items.append({
+            "name": p.get("name"),
+            "type": _short_type(p.get("type")),
+            "lat": round(wlat, 6), "lng": round(wlng, 6),
+            "distance": dist,
+            "address": p.get("address") or "",
+        })
+    items.sort(key=lambda x: x["distance"])
+    try:
+        total = int(payload.get("count") or len(items))
+    except (TypeError, ValueError):
+        total = len(items)
+    data = {
+        "kind": kind,
+        "label": cfg["label"],
+        "near": items[0]["distance"] if items else None,
+        "n": total,
+        "items": items,
+    }
+    if use_cache:
+        cache[ck] = {"at": _now_iso(), "data": data,
+                     "lat": round(lat, 4), "lng": round(lng, 4)}
+        if own_cache:
+            _save_cache(path, cache)
+    return data
+
+
+def poi_around_multi(lat: float, lng: float, kinds: list[str] | None = None,
+                     per_kind: int = 6, use_cache: bool = True) -> dict | None:
+    """按类别拉周边 POI。任何一类没问到就整体返回 None（不做部分填充）。"""
+    kinds = [k for k in (kinds or list(POI_KINDS.keys())) if k in POI_KINDS]
+    cache = _load_cache(_poi_cache_path())
+    out = {}
+    for k in kinds:
+        d = poi_one_kind(lat, lng, k, per_kind=per_kind, use_cache=use_cache, cache=cache)
+        if d is None:
+            return None
+        out[k] = d
+    if use_cache:
+        _save_cache(_poi_cache_path(), cache)
+    return {
+        "kinds": {k: {"label": POI_KINDS[k]["label"], "icon": POI_KINDS[k]["icon"],
+                      "color": POI_KINDS[k]["color"], "radius": POI_KINDS[k]["radius"]}
+                  for k in kinds},
+        "by_kind": out,
+        "captured_at": _now_iso(),
+    }
+
+
 def route_driving(from_lat: float, from_lng: float,
                   to_lat: float, to_lng: float) -> dict | None:
-    """高德驾车路径规划（带实时路况的耗时）。返回米 / 秒。"""
+    """高德驾车路径规划（带实时路况的耗时）。返回米 / 秒。
+
+    入参是 WGS-84（我们的口径）；高德的 origin/destination 只认 GCJ-02，
+    不转换的话，起点会落在 500 米外的另一条路上——"23 分钟"就成了别处的通勤。
+    """
+    flat, flng = wgs2gcj(from_lat, from_lng)
+    tlat, tlng = wgs2gcj(to_lat, to_lng)
     payload = _http("direction/driving", {
-        "origin": f"{from_lng:.6f},{from_lat:.6f}",
-        "destination": f"{to_lng:.6f},{to_lat:.6f}",
+        "origin": f"{flng:.6f},{flat:.6f}",
+        "destination": f"{tlng:.6f},{tlat:.6f}",
         "strategy": 0,
         "extensions": "base",
     })
