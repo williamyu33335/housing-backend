@@ -23,7 +23,8 @@ except Exception:  # noqa: BLE001
 
 from listings_match import match_listings  # V8.6 房源匹配（纯函数，可脱库单测）
 import collect  # V9.1 匿名画像：纯函数，不依赖数据库
-import accounts  # V10.0 账号密码哈希 / 用户名与消息校验（纯标准库）
+import accounts  # 账号密码哈希 / 用户名与消息校验（纯标准库）
+import sms  # V11.0 短信验证码（provider: none/dev/webhook）
 
 # =====================================================================
 # 🧭 V8.10 房源级周边设施（可选数据）
@@ -2240,30 +2241,48 @@ def get_regions():
 
 
 # =====================================================================
-# V10.0 账号 / 消息 / 隐私
+# V11.0 手机号账号 / 短信验证码 / 一对一聊天 / 系统通知
 # ---------------------------------------------------------------------
-# 只做三件事：
-#   1. 用户名 + 密码（PBKDF2 哈希）注册登录，发会话 token；
-#   2. 公共频道消息：不同设备、不同账号之间能互相看见（跨设备聊天）；
-#   3. 把市场调研数据（职业/行业/收入区间/目标城市与预算）写进 user_profiles，
-#      登录用户只关联内部数字 id，不存用户名、不存手机号。
-# 没有数据库时：接口返回 503 并说明原因，不假装成功（本地开发友好）。
+# 为什么改：
+#   · 用户明确要求"手机号 + 验证码"作为账号凭据，和主流 App 一致；
+#   · 公共大厅删除（没有需求、留着生 bug），只保留一对一聊天 + 系统通知；
+#   · 同一台设备登录一次后 token 保存在本机，下次免验证码；
+#     换设备 / 换浏览器必须重新获取验证码。
+# 隐私：手机号只用于登录与账号安全，不写进市场调研表；密码只存哈希。
 # =====================================================================
+class SmsSendBody(BaseModel):
+    phone: str = Field(min_length=11, max_length=11)
+    scene: str = Field(default="login", max_length=16)
+
+
 class RegisterBody(BaseModel):
-    username: str = Field(min_length=3, max_length=20)
-    password: str = Field(min_length=6, max_length=64)
+    phone: str = Field(min_length=11, max_length=11)
+    code: str = Field(min_length=4, max_length=8)
+    password: str = Field(default="", max_length=64)
     nickname: str = Field(default="", max_length=20)
 
 
 class LoginBody(BaseModel):
-    username: str = Field(min_length=3, max_length=20)
-    password: str = Field(min_length=6, max_length=64)
+    phone: str = Field(min_length=11, max_length=11)
+    code: str = Field(default="", max_length=8)
+    password: str = Field(default="", max_length=64)
 
 
-class MessageBody(BaseModel):
-    thread: str = Field(default="general", max_length=32)
-    text: str = Field(min_length=1, max_length=accounts.MAX_MESSAGE_LEN)
-    client_id: str = Field(default="", max_length=64)
+class PasswordBody(BaseModel):
+    old_password: str = Field(default="", max_length=64)
+    new_password: str = Field(min_length=6, max_length=64)
+
+
+class ProfilePatch(BaseModel):
+    nickname: str = Field(min_length=1, max_length=20)
+
+
+class OpenChatBody(BaseModel):
+    peer_phone: str = Field(min_length=11, max_length=11)
+
+
+class ChatSendBody(BaseModel):
+    text: str = Field(min_length=1, max_length=500)
 
 
 def _bearer(request: Request) -> str:
@@ -2274,7 +2293,6 @@ def _bearer(request: Request) -> str:
 
 
 def _authorized(request: Request) -> tuple[dict | None, str]:
-    """返回 (user, token)。数据库不可用 / token 无效都返回 (None, token)。"""
     token = _bearer(request)
     if not token or not (data_layer and data_layer.enabled()):
         return None, token
@@ -2295,15 +2313,34 @@ def _need_db():
                             detail="账号功能需要数据库（DATABASE_URL 未配置或连不上）")
 
 
-# 很轻的防刷：同一个 token 2 秒一条、每分钟 30 条。内存计数，重启清零。
+def _require_user(request: Request) -> dict:
+    user = _current_user(request)
+    if not user:
+        raise HTTPException(status_code=401, detail="先登录")
+    return user
+
+
+def _public_user(u: dict) -> dict:
+    """对外只给脱敏手机号：客户端不需要、也不应该拿到完整号码。"""
+    phone = str(u.get("phone") or "")
+    return {
+        "id": int(u["id"]),
+        "nickname": u.get("nickname") or ("用户" + phone[-4:]),
+        "phone_masked": sms.mask_phone(phone),
+        "created_at": u.get("created_at"),
+        "has_password": bool(u.get("has_password")),
+    }
+
+
+# 很轻的防刷（内存计数，多实例不共享；真正的限流在 DB 里按手机号算）
 _MSG_LAST: dict[str, float] = {}
 _MSG_BUCKET: dict[str, list[float]] = {}
+_LOGIN_BUCKET: dict[str, list[float]] = {}
 
 
 def _rate_limit(key: str) -> None:
     now = time.time()
-    last = _MSG_LAST.get(key, 0)
-    if now - last < 2:
+    if now - _MSG_LAST.get(key, 0) < 2:
         raise HTTPException(status_code=429, detail="发得太快了，喘口气再发")
     bucket = [t for t in _MSG_BUCKET.get(key, []) if now - t < 60]
     if len(bucket) >= 30:
@@ -2313,33 +2350,9 @@ def _rate_limit(key: str) -> None:
     _MSG_LAST[key] = now
 
 
-@app.post("/api/auth/register")
-def auth_register(body: RegisterBody):
-    _need_db()
-    username = body.username.strip()
-    if not accounts.valid_username(username):
-        raise HTTPException(status_code=400, detail="用户名只能 3~20 位字母、数字或下划线")
-    if len(body.password) < 6:
-        raise HTTPException(status_code=400, detail="密码至少 6 位")
-    if data_layer.find_user(username):
-        raise HTTPException(status_code=409, detail="这个用户名已经有人用了")
-    nickname = accounts.clean_nickname(body.nickname, username)
-    user = data_layer.create_user(username, accounts.hash_password(body.password), nickname)
-    if not user:
-        raise HTTPException(status_code=409, detail="这个用户名已经有人用了")
-    token = accounts.new_token()
-    data_layer.create_session(user["id"], token)
-    data_layer.touch_login(user["id"])
-    return {"ok": True, "token": token, "user": user}
-
-
-_LOGIN_BUCKET: dict[str, list[float]] = {}
-
-
-def _login_guard(username: str) -> None:
-    """登录防撞库：同一用户名一分钟最多 10 次。内存计数，重启清零。"""
+def _login_guard(phone: str) -> None:
     now = time.time()
-    key = str(username or "").lower()
+    key = str(phone or "")
     bucket = [t for t in _LOGIN_BUCKET.get(key, []) if now - t < 60]
     if len(bucket) >= 10:
         raise HTTPException(status_code=429, detail="尝试太频繁，歇一分钟再试")
@@ -2347,20 +2360,102 @@ def _login_guard(username: str) -> None:
     _LOGIN_BUCKET[key] = bucket
 
 
+def _mask_public(u: dict) -> dict:
+    return u
+
+
+@app.post("/api/auth/sms/send")
+def auth_sms_send(body: SmsSendBody):
+    """发验证码。默认不发（SMS_PROVIDER=none），配置 dev/webhook 后才可用。"""
+    _need_db()
+    phone = body.phone.strip()
+    if not sms.valid_phone(phone):
+        raise HTTPException(status_code=400, detail="手机号格式不对（要 11 位大陆手机号）")
+    scene = body.scene if body.scene in ("login", "register", "reset") else "login"
+    rate = data_layer.sms_rate(phone)
+    if int(rate.get("last_minute") or 0) >= 1:
+        raise HTTPException(status_code=429, detail="验证码刚发过，60 秒后再试")
+    if int(rate.get("last_day") or 0) >= 5:
+        raise HTTPException(status_code=429, detail="这个手机号今天的验证码次数用完了")
+    code = sms.new_code()
+    data_layer.save_sms_code(phone, scene, sms.hash_code(phone, code), sms.CODE_TTL_SECONDS)
+    ok, dev_code, err = sms.send_code(phone, code, scene)
+    if not ok:
+        raise HTTPException(status_code=503, detail=err or "短信发送失败")
+    return {"ok": True, "expires_in": sms.CODE_TTL_SECONDS,
+            "phone_masked": sms.mask_phone(phone),
+            "dev_code": dev_code}
+
+
+@app.post("/api/auth/register")
+def auth_register(body: RegisterBody):
+    _need_db()
+    phone = body.phone.strip()
+    if not sms.valid_phone(phone):
+        raise HTTPException(status_code=400, detail="手机号格式不对")
+    # 先看手机号是否已注册：已注册就别浪费用户一条验证码
+    if data_layer.find_user_by_phone(phone):
+        raise HTTPException(status_code=409, detail="这个手机号已经注册过，直接登录")
+    status = data_layer.consume_sms_code(phone, sms.hash_code(phone, body.code.strip()))
+    if status != "ok":
+        msg = {"none": "验证码不存在，先点「获取验证码」",
+               "expired": "验证码过期了，重新获取",
+               "mismatch": "验证码不对",
+               "too_many": "验证码错误次数太多，重新获取"}.get(status, "验证码不可用")
+        raise HTTPException(status_code=400, detail=msg)
+    if body.password and len(body.password) < 6:
+        raise HTTPException(status_code=400, detail="密码至少 6 位，或者留空只用验证码登录")
+    pw_hash = accounts.hash_password(body.password) if body.password else None
+    nick = accounts.clean_nickname(body.nickname, "用户" + phone[-4:])
+    user = data_layer.create_user_phone(phone, nick, pw_hash)
+    if not user:
+        raise HTTPException(status_code=409, detail="这个手机号已经注册过，直接登录")
+    token = accounts.new_token()
+    data_layer.create_session(user["id"], token)
+    data_layer.touch_login(user["id"])
+    try:
+        data_layer.add_notification(user["id"], "欢迎来到经纬置业",
+                                    "这里只做一件事：把 30 年的账算给你看。把城市、预算、收入填进去，"
+                                    "我们会告诉你租几年、贷几年、首付怎么留。\n\n"
+                                    "隐私：我们不收姓名、身份证；手机号只用于登录。")
+        data_layer.add_notification(user["id"], "隐私与数据说明",
+                                    "为了做市场调研，我们只收集：城市、职业方向、行业、收入区间、"
+                                    "目标房价与租贷结构。不收集姓名、手机号（调研表里不存）、"
+                                    "IP、设备号、精确位置。可在「我的 → 设置 → 隐私管理」随时关闭。")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "token": token, "user": _public_user({**user, "phone": phone})}
+
+
 @app.post("/api/auth/login")
 def auth_login(body: LoginBody):
     _need_db()
-    username = body.username.strip()
-    _login_guard(username)
-    row = data_layer.find_user(username)
-    if not row or not accounts.verify_password(body.password, row.get("password_hash", "")):
-        # 统一文案，不告诉对方"是用户名错还是密码错"（防撞库）
-        raise HTTPException(status_code=401, detail="用户名或密码不对")
+    phone = body.phone.strip()
+    if not sms.valid_phone(phone):
+        raise HTTPException(status_code=400, detail="手机号格式不对")
+    _login_guard(phone)
+    row = data_layer.find_user_by_phone(phone)
+    if not row:
+        raise HTTPException(status_code=404, detail="这个手机号还没注册")
+    code = body.code.strip()
+    password = body.password
+    if code:
+        status = data_layer.consume_sms_code(phone, sms.hash_code(phone, code))
+        if status != "ok":
+            msg = {"none": "验证码不存在，先点「获取验证码」",
+                   "expired": "验证码过期了，重新获取",
+                   "mismatch": "验证码不对",
+                   "too_many": "验证码错误次数太多，重新获取"}.get(status, "验证码不可用")
+            raise HTTPException(status_code=401, detail=msg)
+    elif password:
+        if not row.get("password_hash") or not accounts.verify_password(password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="手机号或密码不对")
+    else:
+        raise HTTPException(status_code=400, detail="需要验证码或密码")
     token = accounts.new_token()
     data_layer.create_session(row["id"], token)
     data_layer.touch_login(row["id"])
-    user = {k: row[k] for k in ("id", "username", "nickname", "created_at", "last_login")}
-    return {"ok": True, "token": token, "user": user}
+    return {"ok": True, "token": token, "user": _public_user(row)}
 
 
 @app.post("/api/auth/logout")
@@ -2379,104 +2474,125 @@ def auth_me(request: Request):
     user = _current_user(request)
     if not user:
         return {"ok": False, "user": None}
-    return {"ok": True, "user": user}
-
-
-@app.get("/api/messages/threads")
-def message_threads():
-    if not (data_layer and data_layer.enabled()):
-        return {"ok": True, "threads": [], "fallback": True,
-                "message": "数据库未连接，消息只在本机显示"}
-    try:
-        counts = {r["thread"]: r for r in data_layer.message_threads()}
-    except Exception as e:  # noqa: BLE001
-        logging.warning("读取消息频道失败：%s", e)
-        counts = {}
-    out = []
-    for key, label in accounts.PUBLIC_THREADS.items():
-        c = counts.get(key) or {}
-        out.append({"thread": key, "label": label, "n": int(c.get("n") or 0),
-                    "last_at": c.get("last_at")})
-    return {"ok": True, "threads": out}
-
-
-@app.get("/api/messages")
-def messages_get(thread: str = "general", after_id: int = 0, limit: int = 50):
-    if not accounts.valid_thread(thread):
-        raise HTTPException(status_code=400, detail="没有这个频道")
-    if not (data_layer and data_layer.enabled()):
-        return {"ok": True, "thread": thread, "items": [], "fallback": True,
-                "message": "数据库未连接，暂时收不到别人的消息"}
-    try:
-        items = data_layer.list_messages(thread, after_id=after_id, limit=limit)
-    except Exception as e:  # noqa: BLE001
-        logging.warning("读取消息失败：%s", e)
-        return {"ok": False, "thread": thread, "items": [], "message": "读消息失败：" + str(e)}
-    return {"ok": True, "thread": thread, "items": items, "label": accounts.PUBLIC_THREADS[thread]}
-
-
-@app.post("/api/messages")
-def messages_post(body: MessageBody, request: Request):
-    user, token = _authorized(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="先登录再发言")
-    if not accounts.valid_thread(body.thread):
-        raise HTTPException(status_code=400, detail="没有这个频道")
-    text = accounts.clean_message(body.text)
-    if not text:
-        raise HTTPException(status_code=400, detail="消息不能是空的")
-    _rate_limit(token or user["username"])
-    if not (data_layer and data_layer.enabled()):
-        raise HTTPException(status_code=503, detail="数据库未连接，消息发不出去")
-    try:
-        msg = data_layer.add_message(body.thread, user["id"], user["nickname"], text, body.client_id)
-    except Exception as e:  # noqa: BLE001
-        logging.warning("写消息失败：%s", e)
-        raise HTTPException(status_code=500, detail="消息没发出去，稍后再试")
-    return {"ok": True, "message": msg}
-
-
-class ProfilePatch(BaseModel):
-    nickname: str = Field(min_length=1, max_length=20)
-
-
-class PasswordBody(BaseModel):
-    old_password: str = Field(min_length=1, max_length=64)
-    new_password: str = Field(min_length=6, max_length=64)
+    return {"ok": True, "user": _public_user(user)}
 
 
 @app.post("/api/auth/password")
 def auth_change_password(body: PasswordBody, request: Request):
-    user = _current_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="先登录")
+    user = _require_user(request)
     _need_db()
-    row = data_layer.find_user(user["username"])
-    if not row or not accounts.verify_password(body.old_password, row.get("password_hash", "")):
-        raise HTTPException(status_code=401, detail="旧密码不对")
+    row = data_layer.find_user_by_phone(user.get("phone") or "")
+    if row and row.get("password_hash"):
+        if not accounts.verify_password(body.old_password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="旧密码不对")
     data_layer.update_password(user["id"], accounts.hash_password(body.new_password))
     return {"ok": True}
 
 
 @app.patch("/api/auth/profile")
 def auth_patch_profile(body: ProfilePatch, request: Request):
-    user = _current_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="先登录")
+    user = _require_user(request)
     _need_db()
-    nick = accounts.clean_nickname(body.nickname, user["username"])
+    nick = accounts.clean_nickname(body.nickname, user.get("nickname") or "用户")
     data_layer.update_nickname(user["id"], nick)
-    return {"ok": True, "user": {**user, "nickname": nick}}
+    return {"ok": True, "user": _public_user({**user, "nickname": nick})}
 
 
 @app.delete("/api/auth/account")
 def auth_delete_account(request: Request):
-    """注销账号：删用户，会话级联删除；消息保留但把 from_id 置空（不许一键抹掉公共记录）。"""
-    user = _current_user(request)
-    if not user:
-        raise HTTPException(status_code=401, detail="先登录")
+    user = _require_user(request)
     _need_db()
-    data_layer.delete_user(user["username"])
+    data_layer.delete_user_by_phone(user.get("phone") or "")
+    return {"ok": True}
+
+
+# ---------------- 一对一聊天 ----------------
+@app.get("/api/chats/unread")
+def chats_unread(request: Request):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "chats": 0, "notices": 0, "total": 0}
+    return {"ok": True, **data_layer.unread_total(user["id"])}
+
+
+@app.get("/api/chats")
+def chats_list(request: Request):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "chats": [], "fallback": True}
+    return {"ok": True, "chats": data_layer.list_conversations(user["id"])}
+
+
+@app.post("/api/chats/open")
+def chats_open(body: OpenChatBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    peer = data_layer.find_user_by_phone(body.peer_phone.strip())
+    if not peer:
+        raise HTTPException(status_code=404, detail="这个手机号还没有注册")
+    if int(peer["id"]) == int(user["id"]):
+        raise HTTPException(status_code=400, detail="不能和自己聊天")
+    conv = data_layer.open_conversation(user["id"], peer["id"])
+    if not conv:
+        raise HTTPException(status_code=500, detail="会话创建失败")
+    return {"ok": True, "chat": {
+        "id": conv["id"],
+        "peer": {"id": int(peer["id"]), "nickname": peer.get("nickname"),
+                 "phone_masked": sms.mask_phone(peer.get("phone") or "")},
+        "last_at": conv.get("last_at"),
+    }}
+
+
+@app.get("/api/chats/{chat_id}/messages")
+def chats_messages(chat_id: int, after_id: int = 0, limit: int = 50, request: Request = None):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "items": [], "fallback": True}
+    items = data_layer.list_chat_messages(chat_id, user["id"], after_id=after_id, limit=limit)
+    if items is None:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    return {"ok": True, "chat_id": chat_id, "items": items}
+
+
+@app.post("/api/chats/{chat_id}/messages")
+def chats_send(chat_id: int, body: ChatSendBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    items = data_layer.list_chat_messages(chat_id, user["id"], after_id=0, limit=1)
+    if items is None:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    text = accounts.clean_message(body.text)
+    if not text:
+        raise HTTPException(status_code=400, detail="消息不能是空的")
+    _rate_limit(str(user["id"]))
+    msg = data_layer.add_chat_message(chat_id, user["id"], text)
+    if not msg:
+        raise HTTPException(status_code=500, detail="消息没发出去，稍后再试")
+    return {"ok": True, "message": msg}
+
+
+@app.post("/api/chats/{chat_id}/read")
+def chats_read(chat_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    data_layer.mark_chat_read(chat_id, user["id"])
+    return {"ok": True}
+
+
+# ---------------- 系统通知 ----------------
+@app.get("/api/notifications")
+def notifications_list(request: Request, after_id: int = 0, limit: int = 50):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "items": [], "fallback": True}
+    return {"ok": True, "items": data_layer.list_notifications(user["id"], after_id=after_id, limit=limit)}
+
+
+@app.post("/api/notifications/read")
+def notifications_read(request: Request):
+    user = _require_user(request)
+    _need_db()
+    data_layer.mark_notifications_read(user["id"])
     return {"ok": True}
 
 

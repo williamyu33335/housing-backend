@@ -6,9 +6,11 @@ V7.0 数据访问层：PostgreSQL + PostGIS
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
+import time
 
 try:
     import psycopg2
@@ -24,8 +26,78 @@ def enabled() -> bool:
     return bool(DATABASE_URL and psycopg2)
 
 
+# ---------------------------------------------------------------------
+# 连接池（V11）：每次 API 都新建一条 Neon 连接，在中国访问要 0.8~1.5 秒，
+# 注册一次要连 5~6 次 → 用户等 8 秒。这里放一个小池子（1~10 条），
+# 用完"关闭"其实是归还，连接握手只发生一次。
+# ---------------------------------------------------------------------
+try:
+    from psycopg2 import pool as _pg_pool
+except ImportError:  # pragma: no cover
+    _pg_pool = None
+
+_POOL = None
+
+
+class _PooledConn:
+    """让连接池里的连接也能直接通过 `with conn:` 使用、`.close()` 归还。"""
+
+    def __init__(self, raw, pool):
+        self._raw = raw
+        self._pool = pool
+
+    def cursor(self, *a, **k):
+        return self._raw.cursor(*a, **k)
+
+    def commit(self):
+        return self._raw.commit()
+
+    def rollback(self):
+        return self._raw.rollback()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type:
+                self._raw.rollback()
+            else:
+                self._raw.commit()
+        finally:
+            self.close()
+        return False
+
+    def close(self):
+        if self._raw is not None:
+            try:
+                if self._pool is not None:
+                    self._pool.putconn(self._raw)
+                else:
+                    self._raw.close()
+            except Exception:  # noqa: BLE001
+                try:
+                    self._raw.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._raw = None
+
+
 def _connect():
-    return psycopg2.connect(DATABASE_URL, connect_timeout=3)
+    global _POOL
+    if _pg_pool is not None:
+        if _POOL is None:
+            try:
+                _POOL = _pg_pool.ThreadedConnectionPool(1, 10, DATABASE_URL, connect_timeout=5)
+            except Exception as e:  # noqa: BLE001
+                logging.warning("连接池创建失败，回退单连接：%s", e)
+                _POOL = None
+        if _POOL is not None:
+            try:
+                return _PooledConn(_POOL.getconn(), _POOL)
+            except Exception as e:  # noqa: BLE001
+                logging.warning("从连接池取连接失败：%s", e)
+    return psycopg2.connect(DATABASE_URL, connect_timeout=5)
 
 
 def _query(sql: str, params=None) -> list[dict]:
@@ -298,12 +370,20 @@ _AUTH_READY = False
 _AUTH_DDL = """
 CREATE TABLE IF NOT EXISTS app_users (
     id            BIGSERIAL PRIMARY KEY,
-    username      TEXT NOT NULL UNIQUE,
+    username      TEXT UNIQUE,                -- V10 遗留列，V11 起不再作为登录凭据
+    phone         TEXT,                       -- V11：手机号是账号
+    email         TEXT,
     nickname      TEXT,
-    password_hash TEXT NOT NULL,
+    password_hash TEXT,                       -- 可空：只用验证码登录也可以
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_login    TIMESTAMPTZ
 );
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS phone TEXT;
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE app_users ALTER COLUMN username DROP NOT NULL;
+ALTER TABLE app_users ALTER COLUMN password_hash DROP NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_app_users_phone ON app_users (phone);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_app_users_email ON app_users (email);
 CREATE TABLE IF NOT EXISTS app_sessions (
     token      TEXT PRIMARY KEY,
     user_id    BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -311,16 +391,46 @@ CREATE TABLE IF NOT EXISTS app_sessions (
     last_seen  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_app_sessions_user ON app_sessions (user_id);
-CREATE TABLE IF NOT EXISTS app_messages (
-    id         BIGSERIAL PRIMARY KEY,
-    thread     TEXT NOT NULL DEFAULT 'general',
-    user_id    BIGINT REFERENCES app_users(id) ON DELETE SET NULL,
-    from_name  TEXT,
-    text       TEXT NOT NULL,
-    client_id  TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+-- V11：公共大厅已删除（没有需求，只留一对一聊天 + 系统通知）
+DROP TABLE IF EXISTS app_messages;
+CREATE TABLE IF NOT EXISTS app_sms_codes (
+    id          BIGSERIAL PRIMARY KEY,
+    phone       TEXT NOT NULL,
+    scene       TEXT NOT NULL DEFAULT 'login',
+    code_hash   TEXT NOT NULL,
+    attempts    SMALLINT NOT NULL DEFAULT 0,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_app_messages_thread ON app_messages (thread, id);
+CREATE INDEX IF NOT EXISTS idx_app_sms_phone ON app_sms_codes (phone, created_at DESC);
+CREATE TABLE IF NOT EXISTS app_conversations (
+    id         BIGSERIAL PRIMARY KEY,
+    user_a     BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    user_b     BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_a, user_b)
+);
+CREATE TABLE IF NOT EXISTS app_chat_messages (
+    id              BIGSERIAL PRIMARY KEY,
+    conversation_id BIGINT NOT NULL REFERENCES app_conversations(id) ON DELETE CASCADE,
+    from_user       BIGINT REFERENCES app_users(id) ON DELETE SET NULL,
+    text            TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    read_at         TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_chat_msgs_conv ON app_chat_messages (conversation_id, id);
+CREATE TABLE IF NOT EXISTS app_notifications (
+    id         BIGSERIAL PRIMARY KEY,
+    user_id    BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    title      TEXT,
+    body       TEXT,
+    kind       TEXT DEFAULT 'system',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    read_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_app_notif_user ON app_notifications (user_id, id);
 """
 
 
@@ -426,7 +536,9 @@ def user_by_token(token: str) -> dict | None:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    SELECT u.id, u.username, u.nickname, u.created_at, u.last_login
+                    SELECT u.id, u.username, u.phone, u.email, u.nickname,
+                           u.created_at, u.last_login,
+                           (u.password_hash IS NOT NULL) AS has_password
                       FROM app_sessions s JOIN app_users u ON u.id = s.user_id
                      WHERE s.token = %s
                 """, (str(token),))
@@ -434,7 +546,17 @@ def user_by_token(token: str) -> dict | None:
                 if not row:
                     return None
                 cur.execute("UPDATE app_sessions SET last_seen = now() WHERE token = %s", (str(token),))
-                return _user_row(dict(row))
+                d = dict(row)
+                return {
+                    "id": int(d["id"]),
+                    "username": d.get("username") or "",
+                    "phone": d.get("phone") or "",
+                    "email": d.get("email") or "",
+                    "nickname": d.get("nickname") or "",
+                    "created_at": d["created_at"].isoformat() if d.get("created_at") else None,
+                    "last_login": d["last_login"].isoformat() if d.get("last_login") else None,
+                    "has_password": bool(d.get("has_password")),
+                }
     finally:
         conn.close()
 
@@ -452,107 +574,6 @@ def delete_session(token: str) -> None:
         conn.close()
 
 
-def _msg_row(r: dict) -> dict:
-    return {
-        "id": int(r["id"]),
-        "thread": r["thread"],
-        "user_id": int(r["user_id"]) if r.get("user_id") is not None else None,
-        "from_name": r.get("from_name") or "匿名",
-        "text": r["text"],
-        "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
-    }
-
-
-def list_messages(thread: str, after_id: int = 0, limit: int = 50) -> list[dict]:
-    if not enabled():
-        return []
-    conn = _connect()
-    try:
-        with conn:
-            _ensure_auth(conn)
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("""
-                    SELECT id, thread, user_id, from_name, text, created_at
-                      FROM app_messages
-                     WHERE thread = %s AND id > %s
-                     ORDER BY id ASC
-                     LIMIT %s
-                """, (str(thread), int(after_id or 0), max(1, min(int(limit or 50), 200))))
-                return [_msg_row(dict(r)) for r in cur.fetchall()]
-    finally:
-        conn.close()
-
-
-def add_message(thread: str, user_id: int | None, from_name: str, text: str,
-                client_id: str = "") -> dict | None:
-    if not enabled():
-        return None
-    conn = _connect()
-    try:
-        with conn:
-            _ensure_auth(conn)
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("""
-                    INSERT INTO app_messages (thread, user_id, from_name, text, client_id)
-                    VALUES (%s, %s, %s, %s, %s)
-                    RETURNING id, thread, user_id, from_name, text, created_at
-                """, (str(thread), user_id, from_name, text, client_id or None))
-                return _msg_row(dict(cur.fetchone()))
-    finally:
-        conn.close()
-
-
-def message_threads() -> list[dict]:
-    if not enabled():
-        return []
-    conn = _connect()
-    try:
-        with conn:
-            _ensure_auth(conn)
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("""
-                    SELECT thread, count(*)::int AS n, max(created_at) AS last_at
-                      FROM app_messages GROUP BY thread ORDER BY last_at DESC
-                """)
-                return [{"thread": r["thread"], "n": int(r["n"]),
-                         "last_at": r["last_at"].isoformat() if r.get("last_at") else None}
-                        for r in cur.fetchall()]
-    finally:
-        conn.close()
-
-
-def update_password(user_id: int, password_hash: str) -> bool:
-    """改密码：只写新哈希；旧会话不主动踢（用户自己决定是否退出重登）。"""
-    if not enabled():
-        return False
-    conn = _connect()
-    try:
-        with conn:
-            _ensure_auth(conn)
-            with conn.cursor() as cur:
-                cur.execute("UPDATE app_users SET password_hash = %s WHERE id = %s",
-                            (password_hash, int(user_id)))
-                return cur.rowcount > 0
-    finally:
-        conn.close()
-
-
-def update_nickname(user_id: int, nickname: str) -> bool:
-    """改昵称：只改展示名，不动用户名（用户名是登录凭据）。"""
-    if not enabled():
-        return False
-    conn = _connect()
-    try:
-        with conn:
-            _ensure_auth(conn)
-            with conn.cursor() as cur:
-                cur.execute("UPDATE app_users SET nickname = %s WHERE id = %s",
-                            (str(nickname)[:20], int(user_id)))
-                return cur.rowcount > 0
-    finally:
-        conn.close()
-
-
 def delete_user(username: str) -> bool:
     """注销：删用户，会话与消息按外键级联/置空。用于"删除我的账号"这类功能。"""
     if not enabled():
@@ -564,5 +585,370 @@ def delete_user(username: str) -> bool:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM app_users WHERE username = %s", (str(username),))
                 return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# =====================================================================
+# V11.0 手机号账号 / 验证码 / 一对一聊天 / 系统通知
+# ---------------------------------------------------------------------
+# 和 V10 的区别：
+#   · 账号是手机号（username 只留作兼容，不再登录）；
+#   · 密码可空（验证码登录）；
+#   · 公共大厅删除，改成 conversations + chat_messages；
+#   · 系统通知单独一张表（欢迎、隐私提示、平台消息）。
+# =====================================================================
+def _phone_user_row(r: dict) -> dict:
+    return {
+        "id": int(r["id"]),
+        "phone": r.get("phone") or "",
+        "nickname": r.get("nickname") or ("用户" + str(r.get("phone") or "")[-4:]),
+        "created_at": r.get("created_at").isoformat() if r.get("created_at") else None,
+        "last_login": r.get("last_login").isoformat() if r.get("last_login") else None,
+    }
+
+
+def find_user_by_phone(phone: str) -> dict | None:
+    if not enabled():
+        return None
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, phone, nickname, password_hash, created_at, last_login,
+                           (password_hash IS NOT NULL) AS has_password
+                      FROM app_users WHERE phone = %s
+                """, (str(phone or "").strip(),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                out = _phone_user_row(d)
+                out["password_hash"] = d.get("password_hash") or ""
+                out["has_password"] = bool(d.get("has_password"))
+                return out
+    finally:
+        conn.close()
+
+
+def create_user_phone(phone: str, nickname: str, password_hash: str | None = None) -> dict | None:
+    if not enabled():
+        return None
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_users (phone, nickname, password_hash)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (phone) DO NOTHING
+                    RETURNING id, phone, nickname, created_at, last_login,
+                              (password_hash IS NOT NULL) AS has_password
+                """, (phone, nickname, password_hash))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                out = _phone_user_row(d)
+                out["has_password"] = bool(d.get("has_password"))
+                return out
+    finally:
+        conn.close()
+
+
+def save_sms_code(phone: str, scene: str, code_hash: str, ttl_seconds: int) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO app_sms_codes (phone, scene, code_hash, expires_at) "
+                    "VALUES (%s, %s, %s, now() + make_interval(secs => %s))",
+                    (phone, scene, code_hash, int(ttl_seconds)))
+    finally:
+        conn.close()
+
+
+def sms_rate(phone: str) -> dict:
+    """限频用：最近 60 秒几条、最近 24 小时几条。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT
+                      count(*) FILTER (WHERE created_at > now() - interval '60 seconds')::int AS last_minute,
+                      count(*) FILTER (WHERE created_at > now() - interval '24 hours')::int AS last_day
+                    FROM app_sms_codes WHERE phone = %s
+                """, (phone,))
+                return dict(cur.fetchone())
+    finally:
+        conn.close()
+
+
+def consume_sms_code(phone: str, code_hash: str) -> str:
+    """返回 ok / none / expired / mismatch / too_many。成功后这条码立即作废。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, code_hash, attempts, expires_at, consumed_at
+                      FROM app_sms_codes
+                     WHERE phone = %s AND consumed_at IS NULL
+                     ORDER BY id DESC LIMIT 1
+                """, (phone,))
+                row = cur.fetchone()
+                if not row:
+                    return "none"
+                d = dict(row)
+                if d["consumed_at"] is not None:
+                    return "none"
+                expires = d["expires_at"]
+                if expires is not None and expires.timestamp() < __import__("time").time():
+                    return "expired"
+                if int(d["attempts"] or 0) >= 5:
+                    return "too_many"
+                if not hmac.compare_digest(str(d["code_hash"]), str(code_hash)):
+                    cur.execute("UPDATE app_sms_codes SET attempts = attempts + 1 WHERE id = %s",
+                                (int(d["id"]),))
+                    return "mismatch"
+                cur.execute("UPDATE app_sms_codes SET consumed_at = now() WHERE id = %s",
+                            (int(d["id"]),))
+                return "ok"
+    finally:
+        conn.close()
+
+
+# ---------------- 一对一聊天 ----------------
+def _pair(a: int, b: int) -> tuple[int, int]:
+    a, b = int(a), int(b)
+    return (a, b) if a < b else (b, a)
+
+
+def open_conversation(me: int, peer: int) -> dict | None:
+    a, b = _pair(me, peer)
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_conversations (user_a, user_b) VALUES (%s, %s)
+                    ON CONFLICT (user_a, user_b) DO NOTHING
+                """, (a, b))
+                cur.execute("""
+                    SELECT id, user_a, user_b, created_at, last_at
+                      FROM app_conversations WHERE user_a = %s AND user_b = %s
+                """, (a, b))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                d["peer_id"] = int(b if int(d["user_a"]) == int(me) else d["user_a"])
+                d["id"] = int(d["id"])
+                for k in ("created_at", "last_at"):
+                    if d.get(k) is not None:
+                        d[k] = d[k].isoformat()
+                return d
+    finally:
+        conn.close()
+
+
+def list_conversations(user_id: int) -> list[dict]:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT c.id, c.last_at,
+                           p.id AS peer_id, p.nickname AS peer_nickname, p.phone AS peer_phone,
+                           m.text AS last_text, m.created_at AS last_message_at,
+                           (SELECT count(*)::int FROM app_chat_messages x
+                             WHERE x.conversation_id = c.id
+                               AND x.from_user <> %s AND x.read_at IS NULL) AS unread
+                      FROM app_conversations c
+                      JOIN app_users p ON p.id = CASE WHEN c.user_a = %s THEN c.user_b ELSE c.user_a END
+                      LEFT JOIN LATERAL (
+                           SELECT text, created_at FROM app_chat_messages z
+                            WHERE z.conversation_id = c.id ORDER BY z.id DESC LIMIT 1
+                      ) m ON true
+                     WHERE c.user_a = %s OR c.user_b = %s
+                     ORDER BY COALESCE(m.created_at, c.last_at) DESC
+                """, (int(user_id), int(user_id), int(user_id), int(user_id)))
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    d["id"] = int(d["id"])
+                    d["peer_id"] = int(d["peer_id"])
+                    d["unread"] = int(d.get("unread") or 0)
+                    d["peer_phone_masked"] = _mask_phone(d.get("peer_phone") or "")
+                    d.pop("peer_phone", None)
+                    for k in ("last_at", "last_message_at"):
+                        if d.get(k) is not None:
+                            d[k] = d[k].isoformat()
+                    out.append(d)
+                return out
+    finally:
+        conn.close()
+
+
+def _mask_phone(p: str) -> str:
+    p = str(p or "")
+    return p[:3] + "****" + p[-4:] if len(p) == 11 else ""
+
+
+def list_chat_messages(conversation_id: int, user_id: int, after_id: int = 0,
+                       limit: int = 50) -> list[dict] | None:
+    """先验证会话成员身份；不是成员返回 None（接口层给 403）。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT user_a, user_b FROM app_conversations WHERE id = %s",
+                            (int(conversation_id),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                if int(user_id) not in (int(row["user_a"]), int(row["user_b"])):
+                    return None
+                cur.execute("""
+                    SELECT id, conversation_id, from_user, text, created_at, read_at
+                      FROM app_chat_messages
+                     WHERE conversation_id = %s AND id > %s
+                     ORDER BY id ASC LIMIT %s
+                """, (int(conversation_id), int(after_id or 0), max(1, min(int(limit or 50), 200))))
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    d["id"] = int(d["id"])
+                    d["conversation_id"] = int(d["conversation_id"])
+                    d["from_user"] = int(d["from_user"]) if d.get("from_user") is not None else None
+                    d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
+                    d["read_at"] = d["read_at"].isoformat() if d.get("read_at") else None
+                    out.append(d)
+                return out
+    finally:
+        conn.close()
+
+
+def add_chat_message(conversation_id: int, from_user: int, text: str) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_chat_messages (conversation_id, from_user, text)
+                    VALUES (%s, %s, %s)
+                    RETURNING id, conversation_id, from_user, text, created_at
+                """, (int(conversation_id), int(from_user), text))
+                row = cur.fetchone()
+                cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
+                            (int(conversation_id),))
+                if not row:
+                    return None
+                d = dict(row)
+                d["id"] = int(d["id"])
+                d["conversation_id"] = int(d["conversation_id"])
+                d["from_user"] = int(d["from_user"])
+                d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
+                return d
+    finally:
+        conn.close()
+
+
+def mark_chat_read(conversation_id: int, user_id: int) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    UPDATE app_chat_messages SET read_at = now()
+                     WHERE conversation_id = %s AND from_user <> %s AND read_at IS NULL
+                """, (int(conversation_id), int(user_id)))
+    finally:
+        conn.close()
+
+
+# ---------------- 系统通知 ----------------
+def add_notification(user_id: int, title: str, body: str, kind: str = "system") -> None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO app_notifications (user_id, title, body, kind)
+                    VALUES (%s, %s, %s, %s)
+                """, (int(user_id), title[:60], body[:500], kind))
+    finally:
+        conn.close()
+
+
+def list_notifications(user_id: int, after_id: int = 0, limit: int = 50) -> list[dict]:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, title, body, kind, created_at, read_at
+                      FROM app_notifications
+                     WHERE user_id = %s AND id > %s
+                     ORDER BY id ASC LIMIT %s
+                """, (int(user_id), int(after_id or 0), max(1, min(int(limit or 50), 200))))
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    d["id"] = int(d["id"])
+                    d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
+                    d["read_at"] = d["read_at"].isoformat() if d.get("read_at") else None
+                    out.append(d)
+                return out
+    finally:
+        conn.close()
+
+
+def mark_notifications_read(user_id: int) -> None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_notifications SET read_at = now() "
+                            "WHERE user_id = %s AND read_at IS NULL", (int(user_id),))
+    finally:
+        conn.close()
+
+
+def unread_total(user_id: int) -> dict:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT
+                      (SELECT count(*)::int FROM app_chat_messages m
+                         JOIN app_conversations c ON c.id = m.conversation_id
+                        WHERE (c.user_a = %s OR c.user_b = %s)
+                          AND m.from_user <> %s AND m.read_at IS NULL) AS chats,
+                      (SELECT count(*)::int FROM app_notifications
+                        WHERE user_id = %s AND read_at IS NULL) AS notices
+                """, (int(user_id), int(user_id), int(user_id), int(user_id)))
+                d = dict(cur.fetchone())
+                return {"chats": int(d.get("chats") or 0),
+                        "notices": int(d.get("notices") or 0),
+                        "total": int(d.get("chats") or 0) + int(d.get("notices") or 0)}
     finally:
         conn.close()
