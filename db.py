@@ -204,8 +204,113 @@ def list_listings(city_code=None, max_price=None, min_area=None,
         "min_area": min_area,
         "bedrooms": bedrooms,
         "district_id": district_id,
-        "limit": max(1, min(int(limit or 50), 500)),
+        "limit": max(1, min(int(limit or 50), 2000)),
     })
+
+
+def list_listings_map(city_code=None, limit: int = 400) -> list[dict]:
+    """V12：地图打点只需要"位置 + 价格 + 面积"，不要把 30 个字段全搬一遍。
+
+    为什么单独一条：1725 套房源按全字段返回约 350KB，手机 4G 下加上 Neon
+    往返要 4~6 秒，地图的 4 秒超时会直接判"接口不可用"。这里只取 10 列。
+    """
+    return _query("""
+        SELECT l.id,
+               l.community,
+               l.total_price::float AS total_price,
+               l.area_sqm::float    AS area_sqm,
+               l.price_sqm::float   AS price_sqm,
+               l.bedrooms,
+               COALESCE(d.name, l.district_text) AS district_name,
+               COALESCE(l.lat, d.lat) AS lat,
+               COALESCE(l.lng, d.lng) AS lng,
+               (l.lat IS NULL)        AS geo_approximate,
+               CASE WHEN l.lat IS NOT NULL THEN 'exact'
+                    WHEN d.id IS NOT NULL THEN 'district'
+                    ELSE 'none' END    AS geo_level,
+               l.source
+          FROM listings l
+          LEFT JOIN districts d ON d.id = l.district_id
+         WHERE (%(city_code)s::text IS NULL OR l.city_code = %(city_code)s)
+           AND l.status = 'active'
+         ORDER BY l.price_suspect ASC NULLS LAST, l.total_price ASC NULLS LAST, l.id
+         LIMIT %(limit)s
+    """, {"city_code": city_code, "limit": max(1, min(int(limit or 400), 500))})
+
+
+def list_listings_pool(city_code=None, min_price=None, max_price=None,
+                       limit: int = 3000) -> list[dict]:
+    """匹配用的轻量房源池：只取"和预算/面积/位置有关"的列。
+
+    为什么不用 list_listings：那条 SQL 为了兼容老字段，每行都做一次 to_jsonb(l)，
+    1725 行时要几十秒。匹配只需要价格、面积、居室、区位、坐标。
+    """
+    return _query("""
+        SELECT l.id,
+               l.community, l.block,
+               COALESCE(d.name, l.district_text) AS district_name,
+               l.total_price::float AS total_price,
+               l.area_sqm::float    AS area_sqm,
+               l.price_sqm::float   AS price_sqm,
+               l.bedrooms,
+               COALESCE(l.lat, d.lat) AS lat,
+               COALESCE(l.lng, d.lng) AS lng,
+               (l.lat IS NULL)        AS geo_approximate,
+               CASE WHEN l.lat IS NOT NULL THEN 'exact'
+                    WHEN d.id IS NOT NULL THEN 'district'
+                    ELSE 'none' END    AS geo_level,
+               l.source, l.url
+          FROM listings l
+          LEFT JOIN districts d ON d.id = l.district_id
+         WHERE (%(city_code)s::text IS NULL OR l.city_code = %(city_code)s)
+           AND l.status = 'active'
+           AND (%(min_price)s::numeric IS NULL OR l.total_price >= %(min_price)s)
+           AND (%(max_price)s::numeric IS NULL OR l.total_price <= %(max_price)s)
+         ORDER BY l.total_price ASC NULLS LAST, l.id
+         LIMIT %(limit)s
+    """, {"city_code": city_code, "min_price": min_price, "max_price": max_price,
+          "limit": max(1, min(int(limit or 3000), 5000))})
+
+
+# ---------------------------------------------------------------------
+# V12.1 本地 POI 实体库查询（运行时零高德调用）
+# ---------------------------------------------------------------------
+def pois_near(lat: float, lng: float, kinds: list[str], per_kind: int = 6) -> list[dict]:
+    """按类别查最近的 POI：每类最多 per_kind 个点 + 窗口内总数。
+
+    返回扁平行（kind/name/lat/lng/distance/address/cnt），由接口层组装。
+    半径是每个类别自己的搜索窗口（地铁 2.5km、药店 1.2km…），和采集时一致。
+    """
+    import amap as _amap  # 只读 POI_KINDS 元数据
+    wanted = [(k, int(_amap.POI_KINDS[k]["radius"])) for k in kinds if k in _amap.POI_KINDS]
+    if not wanted:
+        return []
+    ks = [w[0] for w in wanted]
+    rs = [w[1] for w in wanted]
+    return _query("""
+        WITH wanted(kind, radius) AS (
+            SELECT * FROM unnest(%(kinds)s::text[], %(radii)s::int[]) AS t(kind, radius)
+        ), pt AS (
+            SELECT ST_SetSRID(ST_MakePoint(%(lng)s, %(lat)s), 4326)::geography AS g
+        )
+        SELECT w.kind, p.name, p.lat, p.lng, p.address, (p.raw->>'type') AS type,
+               ST_Distance(p.geom::geography, pt.g)::int AS distance,
+               (SELECT count(*)::int FROM pois p2
+                 WHERE p2.category = w.kind AND p2.geom IS NOT NULL
+                   AND ST_DWithin(p2.geom::geography, pt.g, w.radius)) AS cnt
+          FROM wanted w
+          JOIN LATERAL (
+              SELECT p0.name, p0.lat, p0.lng, p0.address, p0.raw, p0.geom
+                FROM pois p0, pt
+               WHERE p0.category = w.kind AND p0.geom IS NOT NULL
+                 AND ST_DWithin(p0.geom::geography, pt.g, w.radius)
+               ORDER BY ST_Distance(p0.geom::geography, pt.g)
+               LIMIT %(per_kind)s
+          ) p ON TRUE
+         CROSS JOIN pt
+         ORDER BY w.kind, distance
+    """, {"kinds": ks, "radii": rs, "lat": lat, "lng": lng,
+          "per_kind": max(1, min(int(per_kind or 6), 25))})
 
 
 def listing_stats(city_code=None) -> list[dict]:
@@ -538,7 +643,8 @@ def user_by_token(token: str) -> dict | None:
                 cur.execute("""
                     SELECT u.id, u.username, u.phone, u.email, u.nickname,
                            u.created_at, u.last_login,
-                           (u.password_hash IS NOT NULL) AS has_password
+                           (u.password_hash IS NOT NULL) AS has_password,
+                           COALESCE(u.role, 'user') AS role
                       FROM app_sessions s JOIN app_users u ON u.id = s.user_id
                      WHERE s.token = %s
                 """, (str(token),))
@@ -556,6 +662,7 @@ def user_by_token(token: str) -> dict | None:
                     "created_at": d["created_at"].isoformat() if d.get("created_at") else None,
                     "last_login": d["last_login"].isoformat() if d.get("last_login") else None,
                     "has_password": bool(d.get("has_password")),
+                    "role": d.get("role") or "user",
                 }
     finally:
         conn.close()
@@ -655,6 +762,54 @@ def create_user_phone(phone: str, nickname: str, password_hash: str | None = Non
                 out = _phone_user_row(d)
                 out["has_password"] = bool(d.get("has_password"))
                 return out
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------
+# V12.0 账号维护（补上 V11 漏掉的三个函数）
+# ---------------------------------------------------------------------
+# 这三个函数在 main.py 里一直被调用，但 db.py 从来没实现：
+#   · 改密码 → data_layer.update_password
+#   · 改昵称 → data_layer.update_nickname
+#   · 注销   → data_layer.delete_user_by_phone
+# 结果是这三个按钮一点就 500。这里补齐，并统一按"手机号账号"处理。
+# ---------------------------------------------------------------------
+def update_password(user_id: int, password_hash: str) -> bool:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_users SET password_hash = %s WHERE id = %s",
+                            (password_hash, int(user_id)))
+                return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def update_nickname(user_id: int, nickname: str) -> bool:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_users SET nickname = %s WHERE id = %s",
+                            (str(nickname or "")[:20], int(user_id)))
+                return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_user_by_phone(phone: str) -> bool:
+    """注销：账号删掉，会话/聊天/通知/照片按外键级联或置空。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM app_users WHERE phone = %s", (str(phone or "").strip(),))
+                return cur.rowcount > 0
     finally:
         conn.close()
 
@@ -952,3 +1107,62 @@ def unread_total(user_id: int) -> dict:
                         "total": int(d.get("chats") or 0) + int(d.get("notices") or 0)}
     finally:
         conn.close()
+
+# =====================================================================
+# V12.0 房源检索（筛选下推）+ 详情
+# ---------------------------------------------------------------------
+# SQL 由 listings_search.py 拼（纯函数、可单测），这里只负责执行。
+# 注意：接口层只查 status='active'；销售/后台用自己的查询，别混。
+# =====================================================================
+def search_listings(where: str, params: dict, sort: str = "default",
+                    limit: int = 20, offset: int = 0) -> list[dict]:
+    import listings_search
+    return _query(listings_search.search_sql(where, sort, limit, offset), params)
+
+
+def count_listings(where: str, params: dict) -> int:
+    import listings_search
+    rows = _query(listings_search.count_sql(where), params)
+    return int(rows[0]["n"]) if rows else 0
+
+
+def listing_facets(where: str, params: dict) -> dict:
+    """一次查询拿区域 + 板块两组聚合（见 listings_search.facets_sql）。"""
+    import listings_search
+    rows = _query(listings_search.facets_sql(where), params)
+    out = {"districts": [], "blocks": []}
+    for r in rows:
+        item = {"name": r.get("name"), "n": int(r.get("n") or 0),
+                "avg_price_sqm": r.get("avg_price_sqm"),
+                "avg_price_wan": r.get("avg_price_wan"),
+                "min_price_wan": r.get("min_price_wan"),
+                "max_price_wan": r.get("max_price_wan")}
+        if r.get("kind") == "block":
+            out["blocks"].append(item)
+        else:
+            out["districts"].append(item)
+    return out
+
+
+def listing_blocks(where: str, params: dict, limit: int = 80) -> list[dict]:
+    import listings_search
+    return _query(listings_search.blocks_sql(where, limit), params)
+
+
+def listing_detail(listing_id: int) -> dict | None:
+    import listings_search
+    rows = _query(listings_search.DETAIL_SQL, {"id": int(listing_id)})
+    return rows[0] if rows else None
+
+
+def listing_photos(listing_id: int) -> list[dict]:
+    import listings_search
+    return _query(listings_search.PHOTOS_SQL, {"id": int(listing_id)})
+
+
+def photo_blob(photo_id: int) -> dict | None:
+    rows = _query("""
+        SELECT id, listing_id, mime, data, bytes, width, height, created_at
+          FROM listing_photos WHERE id = %s
+    """, (int(photo_id),))
+    return rows[0] if rows else None

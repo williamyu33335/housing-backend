@@ -1,5 +1,6 @@
-﻿fastapi
+fastapi
 uvicorn
 pydantic
 psycopg2-binary
 python-dotenv
+Pillow

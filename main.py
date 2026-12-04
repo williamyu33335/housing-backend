@@ -2,8 +2,10 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ConfigDict
+import base64
+import io
 import math
 import json
 import logging
@@ -15,6 +17,17 @@ try:
     import db as data_layer
 except Exception:  # noqa: BLE001
     data_layer = None
+
+try:
+    import sales_db
+except Exception:  # noqa: BLE001
+    sales_db = None
+
+try:
+    import listings_search as ls
+except Exception:  # noqa: BLE001
+    ls = None
+
 
 try:
     import amap as amap_client
@@ -1997,19 +2010,23 @@ def api_listings(
     district_id: Optional[int] = None,
     limit: int = 50,
 ):
-    """V7.1：房源列表。没库、没数据、或查询失败都返回空数组 + 原因，绝不编造。"""
+    """V12：地图打点用的轻量房源列表（只返回位置/价格/面积）。
+
+    为什么不再返回全字段：1725 套 × 30 列约 350KB，手机 4G 加 Neon 往返
+    要 4~6 秒，地图 4 秒超时会误判"接口不通"。列表页走 /api/listings/search。
+    参数保留，方便老链接和测试继续用。
+    """
     if not (data_layer and data_layer.enabled()):
         return {"code": 200, "data": [], "fallback": True, "reason": "数据库未启用"}
     try:
-        rows = data_layer.list_listings(
-            city_code=city_code,
-            max_price=(max_price_wan * 10000 if max_price_wan is not None else None),
-            min_area=min_area,
-            bedrooms=bedrooms,
-            district_id=district_id,
-            limit=limit,
-        )
-        return {"code": 200, "data": rows, "count": len(rows)}
+        rows = data_layer.list_listings_map(city_code=city_code, limit=limit or 400)
+        if max_price_wan is not None:
+            rows = [r for r in rows if (r.get("total_price") or 0) <= max_price_wan * 10000]
+        if min_area is not None:
+            rows = [r for r in rows if (r.get("area_sqm") or 0) >= min_area]
+        if bedrooms is not None:
+            rows = [r for r in rows if r.get("bedrooms") == bedrooms]
+        return {"code": 200, "data": rows, "count": len(rows), "compact": True}
     except Exception as e:  # noqa: BLE001
         logging.warning("读取 listings 失败：%s", e)
         return {"code": 200, "data": [], "fallback": True, "reason": str(e)}
@@ -2063,12 +2080,30 @@ def api_listings_match(req: ListingMatchRequest):
                 "pool": {"n": 0}, "band": {}, "nearest": [], "fallback": True}
 
     try:
-        rows = data_layer.list_listings(city_code=req.city_code, limit=500)
+        # V12：房源从 34 涨到 1725。这里先在 SQL 里按预算±容差过滤（通常剩几十套），
+        # 不再把 2000 行整表搬进 Python 再筛——那条 SQL 每行做一次 to_jsonb，要几十秒。
+        budget = float(req.budget_wan or 0)
+        lo = hi = None
+        if budget > 0:
+            lo = budget * (1 - req.price_tol) * 10000
+            hi = budget * (1 + req.price_tol) * 10000
+        rows = data_layer.list_listings_pool(city_code=req.city_code, min_price=lo, max_price=hi)
     except Exception as e:  # noqa: BLE001
         logging.warning("房源匹配读取失败：%s", e)
         return {"code": 200, "data": [], "count": 0, "reason": "error",
                 "message": "读房源表失败：" + str(e), "pool": {"n": 0}, "band": {},
                 "nearest": [], "fallback": True}
+
+    inventory = None
+    try:
+        stats = data_layer.listing_stats(city_code=req.city_code)
+        if stats:
+            s = stats[0]
+            inventory = {"n": int(s.get("n") or 0),
+                         "min_wan": float(s.get("min_price") or 0) / 10000.0,
+                         "max_wan": float(s.get("max_price") or 0) / 10000.0}
+    except Exception:  # noqa: BLE001
+        inventory = None
 
     res = match_listings(
         rows,
@@ -2081,6 +2116,7 @@ def api_listings_match(req: ListingMatchRequest):
         amenity_by_coord=amenity_map(),
         pref=req.pref if req.pref in ("commute", "family", "leisure") else "commute",
         amenity_weight=req.amenity_weight,
+        inventory=inventory,
     )
     res.update({
         "code": 200,
@@ -2155,50 +2191,115 @@ def api_collect_summary(days: int = 90, token: str = ""):
     return {"ok": True, "enabled": True, "days": days, **data_layer.profile_summary(days)}
 
 
+def _cache_listing_amenities(lat: float, lng: float, multi: dict) -> None:
+    """把在线取到的周边写回 listing_amenities（按坐标），下次谁看都不用再打高德。
+
+    只写"这次真的取到"的类目，合并已有数据——不能拿 6 类覆盖掉之前的 8 类。
+    """
+    if not (data_layer and data_layer.enabled()):
+        return
+    import amenity_score
+    by_kind = (multi or {}).get("by_kind") or {}
+    simple = {k: {"near": v.get("near"), "n": v.get("n")} for k, v in by_kind.items()}
+    scores = amenity_score.scores_all(simple)
+    coord_key = "%.5f,%.5f" % (lat, lng)
+    try:
+        data_layer._query("""
+            INSERT INTO listing_amenities (coord_key, city_code, lat, lng, radius_m, data, scores,
+                                           captured_at, geom)
+            VALUES (%s, '450100', %s, %s, 3000, %s::jsonb, %s::jsonb, now(),
+                    ST_SetSRID(ST_MakePoint(%s, %s), 4326))
+            ON CONFLICT (coord_key) DO UPDATE SET
+                data = listing_amenities.data || EXCLUDED.data,
+                scores = EXCLUDED.scores,
+                captured_at = now(),
+                geom = EXCLUDED.geom
+        """, (coord_key, lat, lng, json.dumps(simple, ensure_ascii=False),
+              json.dumps(scores, ensure_ascii=False), lng, lat))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("周边数据回写失败（不影响本次展示）：%s", e)
+
+
 @app.get("/api/poi/around")
 def api_poi_around(lat: float, lng: float, radius: int = 1500,
                    keywords: str = "", limit: int = 25,
-                   kinds: str = "", per_kind: int = 6):
-    """V9.8：选中房源后，把它周边的 POI 按类别返回（地铁/公交/学校/医院/…）。
+                   kinds: str = "", per_kind: int = 6, live: int = 0):
+    """选中房源后，按类别返回它周边的 POI。
 
-    以前是一次 keywords="" 的查询，返回的永远是最密集的餐饮、商场、生活服务，
-    用户问"最近的地铁多远"根本答不上来。现在每类单独问一次，再合并：
-      · 带 kinds=metro,bus,... 只取指定类别；
-      · 不带就取默认 12 类；
-      · 同时保留 items（平铺、按距离排序）给旧版前端兜底。
+    V12.1 起默认查**本地 POI 实体库**（pois 表，7672 个点，高德历史采集），
+    运行时零高德调用——额度用完也不影响看周边。
+      · `live=1` 才会实时问高德（额度恢复后调试用，平时不要开）；
+      · 本地库没有这一带的数据时，如实说没有，不调用高德、不编距离。
     """
-    if amap_client is None:
-        return {"ok": False, "items": [], "message": "高德模块未加载"}
-    if not hasattr(amap_client, "poi_around_multi"):
-        # 老版本 amap.py：退回单次查询，别让接口 500
-        items = amap_client.poi_around(lat, lng, radius=radius, keywords=keywords, limit=limit)
-        if items is None:
-            return {"ok": False, "items": [], "message": amap_client.last_error() or "高德没有返回数据"}
-        return {"ok": True, "items": items, "radius": radius, "legacy": True}
-
     want = [k.strip() for k in str(kinds or "").split(",") if k.strip()]
-    multi = amap_client.poi_around_multi(lat, lng, kinds=want or None,
-                                         per_kind=max(1, min(int(per_kind or 6), 12)))
-    if multi is None:
-        return {"ok": False, "items": [], "message": amap_client.last_error() or "高德没有返回数据"}
+    if amap_client is not None:
+        want = want or list(amap_client.POI_KINDS.keys())
 
-    flat, counts = [], {}
-    for k, d in (multi.get("by_kind") or {}).items():
-        counts[k] = {"label": d["label"], "n": d["n"], "near": d["near"],
-                     "count": len(d["items"])}
-        for it in d["items"]:
-            flat.append({**it, "kind": k, "kind_label": d["label"]})
+    if live:
+        if amap_client is None or not hasattr(amap_client, "poi_around_multi"):
+            return {"ok": False, "items": [], "message": "高德模块未加载 / 版本过旧"}
+        multi = amap_client.poi_around_multi(lat, lng, kinds=want or None,
+                                             per_kind=max(1, min(int(per_kind or 6), 12)))
+        if multi is None:
+            return {"ok": False, "items": [],
+                    "message": amap_client.last_error() or "高德没有返回数据"}
+        try:
+            _cache_listing_amenities(lat, lng, multi)
+        except Exception:  # noqa: BLE001
+            pass
+        flat, counts = [], {}
+        for k, d in (multi.get("by_kind") or {}).items():
+            counts[k] = {"label": d["label"], "n": d["n"], "near": d["near"],
+                         "count": len(d["items"])}
+            for it in d["items"]:
+                flat.append({**it, "kind": k, "kind_label": d["label"]})
+        flat.sort(key=lambda x: x.get("distance") or 0)
+        return {"ok": True, "radius": radius, "kinds": multi.get("kinds"),
+                "by_kind": multi.get("by_kind"), "counts": counts, "items": flat,
+                "captured_at": multi.get("captured_at"),
+                "source": "amap_place_around", "distance_note": "直线距离，不是步行时间"}
+
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": False, "items": [], "message": "数据库没连上，本地 POI 库不可用"}
+    try:
+        rows = data_layer.pois_near(lat, lng, want,
+                                    per_kind=max(1, min(int(per_kind or 6), 12)))
+    except Exception as e:  # noqa: BLE001
+        logging.warning("本地 POI 查询失败：%s", e)
+        return {"ok": False, "items": [], "message": "本地 POI 查询失败：" + str(e)}
+
+    if not rows:
+        return {"ok": True, "radius": radius, "kinds": {}, "by_kind": {}, "counts": {},
+                "items": [], "source": "local_poi_store",
+                "message": "本地 POI 库在这一带没有记录。不调用高德（额度为零），也不猜距离。",
+                "distance_note": "直线距离，不是步行时间"}
+
+    by_kind, flat = {}, []
+    for r in rows:
+        k = r["kind"]
+        meta = (amap_client.POI_KINDS.get(k) if amap_client else None) or {}
+        cell = by_kind.get(k)
+        if cell is None:
+            cell = by_kind[k] = {"kind": k, "label": meta.get("label", k),
+                                 "near": int(r["distance"]) if r.get("distance") is not None else None,
+                                 "n": int(r.get("cnt") or 0), "items": []}
+        item = {"name": r.get("name"), "type": r.get("type") or "",
+                "lat": r.get("lat"), "lng": r.get("lng"),
+                "address": r.get("address") or "",
+                "distance": int(r["distance"]) if r.get("distance") is not None else None,
+                "kind": k, "kind_label": cell["label"]}
+        cell["items"].append(item)
+        flat.append(item)
+    counts = {k: {"label": v["label"], "n": v["n"], "near": v["near"],
+                  "count": len(v["items"])} for k, v in by_kind.items()}
     flat.sort(key=lambda x: x.get("distance") or 0)
     return {
-        "ok": True,
-        "radius": radius,
-        "kinds": multi.get("kinds"),
-        "by_kind": multi.get("by_kind"),
-        "counts": counts,
-        "items": flat,
-        "captured_at": multi.get("captured_at"),
-        "source": "amap_place_around",
-        "distance_note": "直线距离，不是步行时间",
+        "ok": True, "radius": radius,
+        "kinds": {k: {"label": v["label"]} for k, v in by_kind.items()},
+        "by_kind": by_kind, "counts": counts, "items": flat,
+        "source": "local_poi_store",
+        "poi_count": len(rows),
+        "distance_note": "直线距离，不是步行时间；来自本地 POI 库（高德历史采集），库里没有的设施可能把距离估大",
     }
 
 
@@ -2323,13 +2424,23 @@ def _require_user(request: Request) -> dict:
 def _public_user(u: dict) -> dict:
     """对外只给脱敏手机号：客户端不需要、也不应该拿到完整号码。"""
     phone = str(u.get("phone") or "")
-    return {
+    out = {
         "id": int(u["id"]),
         "nickname": u.get("nickname") or ("用户" + phone[-4:]),
         "phone_masked": sms.mask_phone(phone),
         "created_at": u.get("created_at"),
         "has_password": bool(u.get("has_password")),
+        "role": u.get("role") or "user",
     }
+    # 销售状态：前端决定"销售中心"入口显示什么（未申请/审核中/已通过）
+    try:
+        if sales_db is not None and data_layer and data_layer.enabled():
+            agent = sales_db.get_agent(int(u["id"]))
+            out["agent_status"] = (agent or {}).get("status") or ""
+            out["agent_name"] = (agent or {}).get("display_name") or ""
+    except Exception:  # noqa: BLE001
+        out["agent_status"] = ""
+    return out
 
 
 # 很轻的防刷（内存计数，多实例不共享；真正的限流在 DB 里按手机号算）
@@ -2596,7 +2707,533 @@ def notifications_read(request: Request):
     return {"ok": True}
 
 
+# =====================================================================
+# V12.0 房源检索（筛选下推）
+# ---------------------------------------------------------------------
+# 为什么改：V11 前端一次拉 500 套再本地筛，房源到 5000 套就撑不住，
+# 而且"第 3 页"根本不存在。现在条件交给服务端，返回 items + total + facets。
+# 纪律：只查 status='active'；单价异常的沉底但仍返回；没有坐标如实标 district。
+# =====================================================================
+@app.get("/api/listings/search")
+def api_listings_search(
+    city_code: str = "450100",
+    districts: str = "",
+    blocks: str = "",
+    min_price_wan: Optional[float] = None,
+    max_price_wan: Optional[float] = None,
+    min_unit_price: Optional[float] = None,
+    max_unit_price: Optional[float] = None,
+    min_area: Optional[float] = None,
+    max_area: Optional[float] = None,
+    rooms: str = "",
+    rooms_gte: Optional[int] = None,
+    house_type: str = "used",
+    q: str = "",
+    sort: str = "default",
+    offset: int = 0,
+    limit: int = 20,
+    with_facets: bool = True,
+):
+    """筛选下推：区域/板块/价格/单价/面积/居室/关键词 + 排序 + 分页 + 聚合。"""
+    if ls is None or not (data_layer and data_layer.enabled()):
+        return {"ok": False, "reason": "no_db", "items": [], "total": 0,
+                "message": "数据库没连上，房源列表暂时不可用（这不是没有房子）。"}
+    sort_key = sort if sort in ls.SORTABLE else "default"
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(int(limit or 20), ls.MAX_LIMIT))
+    base_kwargs = dict(city_code=city_code or "450100", min_price_wan=min_price_wan,
+                       max_price_wan=max_price_wan, min_unit_price=min_unit_price,
+                       max_unit_price=max_unit_price, min_area=min_area, max_area=max_area,
+                       rooms=[r for r in str(rooms or "").split(",") if r.strip()],
+                       rooms_gte=rooms_gte,
+                       house_type=house_type, q=q)
+    where, params = ls.build_where(districts=districts, blocks=blocks, **base_kwargs)
+    try:
+        rows = data_layer.search_listings(where, params, sort_key, limit, offset)
+        # 列表 SQL 自带 count(*) OVER()，不用第二条查询；空结果时才补一次 count
+        total = int(rows[0]["total_count"]) if rows else data_layer.count_listings(where, params)
+        facets = {"districts": [], "blocks": []}
+        if with_facets and offset == 0:
+            # 聚合时故意不吃区域/板块条件：否则用户选了青秀，左栏就只剩青秀
+            scope_where, scope_params = ls.build_where(**base_kwargs)
+            facets = data_layer.listing_facets(scope_where, scope_params)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("房源检索失败：%s", e)
+        return {"ok": False, "reason": "error", "items": [], "total": 0, "message": str(e)}
+    items = [ls.normalize_row(r) for r in rows]
+    return {
+        "ok": True,
+        "items": items, "total": total, "offset": offset, "limit": limit,
+        "has_more": offset + len(items) < total,
+        "sort": sort_key,
+        "facets": facets,
+        "applied": {"districts": [x for x in str(districts or "").split(",") if x],
+                    "blocks": [x for x in str(blocks or "").split(",") if x],
+                    "house_type": house_type},
+        "note": "价格是挂牌价（不是成交价）；坐标只到区/板块的会标区位中心近似。",
+    }
+
+
+@app.get("/api/listings/facets")
+def api_listings_facets(
+    city_code: str = "450100",
+    districts: str = "",
+    blocks: str = "",
+    min_price_wan: Optional[float] = None,
+    max_price_wan: Optional[float] = None,
+    min_unit_price: Optional[float] = None,
+    max_unit_price: Optional[float] = None,
+    min_area: Optional[float] = None,
+    max_area: Optional[float] = None,
+    rooms: str = "",
+    rooms_gte: Optional[int] = None,
+    house_type: str = "used",
+    q: str = "",
+):
+    """区域/板块聚合单独一条：首屏列表不再等它，打开筛选面板前再取。
+
+    聚合故意不吃 districts/blocks —— 否则选了青秀，左栏只剩青秀。
+    """
+    if ls is None or not (data_layer and data_layer.enabled()):
+        return {"ok": False, "reason": "no_db", "facets": {"districts": [], "blocks": []}}
+    where, params = ls.build_where(
+        city_code=city_code or "450100",
+        districts=None, blocks=None,
+        min_price_wan=min_price_wan, max_price_wan=max_price_wan,
+        min_unit_price=min_unit_price, max_unit_price=max_unit_price,
+        min_area=min_area, max_area=max_area,
+        rooms=[r for r in str(rooms or "").split(",") if r.strip()],
+        rooms_gte=rooms_gte, house_type=house_type, q=q,
+    )
+    try:
+        return {"ok": True, "facets": data_layer.listing_facets(where, params)}
+    except Exception as e:  # noqa: BLE001
+        logging.warning("房源聚合失败：%s", e)
+        return {"ok": False, "reason": "error", "message": str(e),
+                "facets": {"districts": [], "blocks": []}}
+
+
+@app.get("/api/listings/{listing_id}")
+def api_listing_detail(listing_id: int):
+    """房源详情：单套字段 + 照片 + 周边（预采的 8 类）+ 经纪人。"""
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": False, "reason": "no_db", "message": "数据库没连上"}
+    try:
+        row = data_layer.listing_detail(listing_id)
+    except Exception as e:  # noqa: BLE001
+        logging.warning("房源详情读取失败：%s", e)
+        return {"ok": False, "reason": "error", "message": str(e)}
+    if not row or row.get("status") != "active":
+        raise HTTPException(status_code=404, detail="这套房不在了（可能已下架或已售）")
+    item = ls.normalize_row(row)
+    item["photos"] = data_layer.listing_photos(listing_id)
+    item["amenities"] = {"scores": row.get("amenity_scores") or {}, "data": None}
+    item["agent"] = None
+    if row.get("agent_id"):
+        try:
+            agent = sales_db.get_agent(int(row["agent_id"])) if sales_db else None
+            item["agent"] = sales_db.public_agent(agent) if agent else None
+        except Exception:  # noqa: BLE001
+            item["agent"] = None
+    return {"ok": True, "item": item,
+            "note": "面积是建筑面积；价格是挂牌价；周边是直线距离，不是步行时间。"}
+
+
+@app.get("/api/photos/{photo_id}")
+def api_photo(photo_id: int):
+    """照片直接从库里吐，带长缓存（照片不可变）。"""
+    if not (data_layer and data_layer.enabled()):
+        raise HTTPException(status_code=503, detail="数据库没连上")
+    row = data_layer.photo_blob(photo_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="照片不存在")
+    data = row.get("data")
+    if isinstance(data, memoryview):
+        data = data.tobytes()
+    return Response(content=data, media_type=row.get("mime") or "image/jpeg",
+                    headers={"Cache-Control": "public, max-age=31536000, immutable",
+                             "Content-Disposition": "inline"})
+
+
+@app.post("/api/listings/{listing_id}/contact")
+def api_listing_contact(listing_id: int, request: Request):
+    """从房源详情联系经纪人：开一个真实的一对一会话，不做假客服。"""
+    user = _require_user(request)
+    _need_db()
+    row = data_layer.listing_detail(listing_id)
+    if not row or row.get("status") != "active":
+        raise HTTPException(status_code=404, detail="这套房不在了")
+    agent_id = row.get("agent_id")
+    if not agent_id:
+        raise HTTPException(status_code=400, detail="这套房暂时没有经纪人在线，可以在「消息」里给平台留言")
+    if int(agent_id) == int(user["id"]):
+        raise HTTPException(status_code=400, detail="这是你自己发布的房源")
+    conv = data_layer.open_conversation(user["id"], int(agent_id))
+    if not conv:
+        raise HTTPException(status_code=500, detail="会话创建失败")
+    # 让经纪人收到一条系统通知：聊天不点开也能知道有人来问
+    try:
+        data_layer.add_notification(
+            int(agent_id), "有人咨询你的房源",
+            "买家对「" + str(row.get("community") or "这套房") + "」发起了咨询，去「消息」里回复。")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "chat_id": conv["id"],
+            "peer": {"id": int(agent_id), "nickname": row.get("agent_name") or "经纪人",
+                     "company": row.get("agent_company") or ""},
+            "hint": "发第一条消息时把小区和总价写上，经纪人回得更快。"}
+
+
+# =====================================================================
+# V12.0 销售入口（谁想在这里卖房，谁自己上传；平台只审核）
+# ---------------------------------------------------------------------
+class AgentApplyBody(BaseModel):
+    display_name: str = Field(min_length=1, max_length=20)
+    real_name: str = Field(default="", max_length=20)
+    company: str = Field(default="", max_length=60)
+    license_no: str = Field(default="", max_length=40)
+    city_code: str = Field(default="450100", min_length=6, max_length=6)
+    service_areas: List[str] = Field(default_factory=list)
+    bio: str = Field(default="", max_length=300)
+    contact_phone: str = Field(default="", max_length=20)
+
+
+class AgentReviewBody(BaseModel):
+    action: str = Field(pattern="^(approve|reject|suspend)$")
+    note: str = Field(default="", max_length=200)
+
+
+class ListingReviewBody(BaseModel):
+    action: str = Field(pattern="^(approve|reject|hide)$")
+    note: str = Field(default="", max_length=200)
+
+
+class ListingFormBody(BaseModel):
+    community: str = Field(min_length=1, max_length=40)
+    title: str = Field(default="", max_length=80)
+    description: str = Field(default="", max_length=1000)
+    district_text: str = Field(default="", max_length=12)
+    block: str = Field(default="", max_length=20)
+    total_price_wan: float = Field(gt=3, le=5000)
+    area_sqm: float = Field(gt=8, le=2000)
+    bedrooms: Optional[int] = Field(default=None, ge=0, le=9)
+    living_rooms: Optional[int] = Field(default=None, ge=0, le=5)
+    bathrooms: Optional[int] = Field(default=None, ge=0, le=5)
+    orientation: str = Field(default="", max_length=10)
+    floor: str = Field(default="", max_length=12)
+    total_floors: Optional[int] = Field(default=None, ge=1, le=120)
+    built_year: Optional[int] = Field(default=None, ge=1900, le=2035)
+    elevator: Optional[bool] = None
+    tags: List[str] = Field(default_factory=list, max_length=8)
+    lat: Optional[float] = Field(default=None, ge=-90, le=90)
+    lng: Optional[float] = Field(default=None, ge=-180, le=180)
+
+
+class PhotoUploadBody(BaseModel):
+    image: str = Field(min_length=32, description="data:image/jpeg;base64,... 或纯 base64")
+
+
+class OpenChatWithBody(BaseModel):
+    listing_id: int
+
+
+def _is_admin(user: dict) -> bool:
+    if (user.get("role") or "") == "admin":
+        return True
+    phones = {p.strip() for p in (os.getenv("ADMIN_PHONES") or "").split(",") if p.strip()}
+    return bool(user.get("phone") and user["phone"] in phones)
+
+
+def _require_admin(request: Request) -> dict:
+    user = _require_user(request)
+    if not _is_admin(user):
+        raise HTTPException(status_code=403, detail="需要平台管理员权限")
+    return user
+
+
+def _require_active_agent(request: Request) -> dict:
+    user = _require_user(request)
+    if sales_db is None:
+        raise HTTPException(status_code=503, detail="销售模块未加载")
+    agent = sales_db.get_agent(user["id"])
+    if not agent:
+        raise HTTPException(status_code=403, detail="先申请成为销售（我的 → 销售中心）")
+    if agent.get("status") != "active":
+        raise HTTPException(status_code=403, detail="销售资料还在审核中（或已被停用）")
+    return user
+
+
+DISTRICT_IDS = {"青秀区": 70, "西乡塘区": 71, "江南区": 72, "兴宁区": 73,
+                "良庆区": 74, "邕宁区": 75, "武鸣区": 76}
+
+
+def _listing_form_to_row(d: ListingFormBody) -> dict:
+    return {
+        "city_code": "450100",
+        "district_id": DISTRICT_IDS.get(d.district_text),
+        "district_text": d.district_text or None,
+        "block": d.block or None,
+        "community": d.community.strip(),
+        "title": d.title.strip() or (d.community.strip() + " " + str(int(d.area_sqm)) + "㎡"),
+        "description": d.description.strip(),
+        "total_price": round(d.total_price_wan * 10000.0, 2),
+        "area_sqm": round(d.area_sqm, 2),
+        "bedrooms": d.bedrooms, "living_rooms": d.living_rooms, "bathrooms": d.bathrooms,
+        "orientation": d.orientation or None,
+        "floor": d.floor or None, "total_floors": d.total_floors,
+        "built_year": d.built_year, "elevator": d.elevator,
+        "tags": [t.strip()[:10] for t in (d.tags or []) if t.strip()][:8],
+        "lat": d.lat, "lng": d.lng,
+    }
+
+
+@app.get("/api/agents/me")
+def agent_me(request: Request):
+    user = _require_user(request)
+    if sales_db is None:
+        return {"ok": False, "reason": "module_missing"}
+    agent = sales_db.get_agent(user["id"])
+    return {"ok": True, "agent": agent, "public": sales_db.public_agent(agent),
+            "role": user.get("role") or "user",
+            "is_admin": _is_admin(user)}
+
+
+@app.post("/api/agents/apply")
+def agent_apply(body: AgentApplyBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    if sales_db is None:
+        raise HTTPException(status_code=503, detail="销售模块未加载")
+    row = sales_db.apply_agent(user["id"], body.model_dump())
+    return {"ok": True, "agent": row,
+            "message": "申请已提交。审核通过后就能上传房源；在那之前可以先写好资料。"}
+
+
+@app.get("/api/sales/listings")
+def sales_listings(request: Request):
+    agent = _require_active_agent(request)
+    items = sales_db.my_listings(agent["id"])
+    quota = 30
+    try:
+        a = sales_db.get_agent(agent["id"])
+        quota = int((a or {}).get("listings_quota") or 30)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "items": items, "quota": quota,
+            "active": sum(1 for x in items if x.get("status") == "active")}
+
+
+@app.get("/api/sales/listings/{listing_id}")
+def sales_get_listing(listing_id: int, request: Request):
+    """销售编辑页用：本人房源 + 照片（待审状态也能看，公开详情接口不会给）。"""
+    agent = _require_active_agent(request)
+    item = sales_db.get_listing_full(listing_id)
+    if not item or int(item.get("agent_id") or 0) != int(agent["id"]):
+        raise HTTPException(status_code=404, detail="找不到这套房，或者不是你发布的")
+    item["photos"] = sales_db.photos_of(listing_id)
+    return {"ok": True, "item": item}
+
+
+@app.post("/api/sales/listings")
+def sales_create_listing(body: ListingFormBody, request: Request):
+    agent = _require_active_agent(request)
+    row = _listing_form_to_row(body)
+    if sales_db.active_listing_count(agent["id"]) >= 30:
+        raise HTTPException(status_code=400, detail="在售房源到 30 套了，先下架几套再传")
+    if row["lat"] is not None and row["lng"] is None or row["lat"] is None and row["lng"] is not None:
+        raise HTTPException(status_code=400, detail="经纬度要成对填，或者都不填（按板块近似）")
+    if row["lat"] is not None and not (21.5 <= row["lat"] <= 24.5 and 106.5 <= row["lng"] <= 110.5):
+        raise HTTPException(status_code=400, detail="坐标不在南宁范围内，检查一下是不是粘贴错了")
+    item = sales_db.create_listing(agent["id"], row)
+    if not item:
+        raise HTTPException(status_code=500, detail="保存失败，稍后再试")
+    return {"ok": True, "item": item,
+            "next": "上传照片后点「提交审核」；审核通过才会出现在买家列表里。"}
+
+
+@app.patch("/api/sales/listings/{listing_id}")
+def sales_update_listing(listing_id: int, body: ListingFormBody, request: Request):
+    agent = _require_active_agent(request)
+    row = _listing_form_to_row(body)
+    item = sales_db.update_listing(listing_id, agent["id"], row)
+    if not item:
+        raise HTTPException(status_code=404, detail="找不到这套房，或者不是你发布的")
+    return {"ok": True, "item": item, "message": "已保存，状态回到待审核。"}
+
+
+@app.delete("/api/sales/listings/{listing_id}")
+def sales_delete_listing(listing_id: int, request: Request):
+    agent = _require_active_agent(request)
+    if not sales_db.delete_listing(listing_id, agent["id"]):
+        raise HTTPException(status_code=404, detail="找不到这套房")
+    return {"ok": True}
+
+
+@app.post("/api/sales/listings/{listing_id}/submit")
+def sales_submit_listing(listing_id: int, request: Request):
+    agent = _require_active_agent(request)
+    status = sales_db.submit_listing(listing_id, agent["id"])
+    if status == "not_found":
+        raise HTTPException(status_code=404, detail="找不到这套房")
+    if status == "empty":
+        raise HTTPException(status_code=400, detail="至少传一张照片再提交——买家点进来不能只有文字")
+    return {"ok": True, "message": "已提交审核，一般当天处理。"}
+
+
+def _decode_photo(data_url: str) -> tuple[bytes, int, int]:
+    """把 dataURL / base64 解成统一 JPEG：去 EXIF、限宽 1280、压到 800KB 以内。
+
+    为什么在服务端做：客户端可以伪造任何尺寸；照片里也可能带手机定位 EXIF。
+    不重新编码就等于把用户的隐私原样发出去。
+    """
+    raw = data_url.strip()
+    if raw.startswith("data:"):
+        try:
+            raw = raw.split(",", 1)[1]
+        except IndexError:
+            raise HTTPException(status_code=400, detail="图片格式不对")
+    try:
+        blob = base64.b64decode(raw, validate=True)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="图片解码失败")
+    if len(blob) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="图片太大（>8MB），先在手机相册里压一下")
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        raise HTTPException(status_code=503, detail="服务端缺少 Pillow，暂时不能收图")
+    try:
+        im = Image.open(io.BytesIO(blob))
+        im = ImageOps.exif_transpose(im)
+        im = im.convert("RGB")
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="这不是一张能打开的图片")
+    if max(im.size) > 1280:
+        im.thumbnail((1280, 1280), Image.LANCZOS)
+    out = io.BytesIO()
+    quality = 82
+    while True:
+        out.seek(0)
+        out.truncate()
+        im.save(out, format="JPEG", quality=quality, optimize=True)
+        if out.tell() <= 800 * 1024 or quality <= 50:
+            break
+        quality -= 8
+    return out.getvalue(), im.width, im.height
+
+
+@app.post("/api/sales/listings/{listing_id}/photos")
+def sales_upload_photo(listing_id: int, body: PhotoUploadBody, request: Request):
+    agent = _require_active_agent(request)
+    photos = sales_db.photos_of(listing_id)
+    if len(photos) >= 8:
+        raise HTTPException(status_code=400, detail="一套房最多 8 张照片，先删一张")
+    jpeg, w, h = _decode_photo(body.image)
+    item = sales_db.add_photo(listing_id, agent["id"], jpeg, w, h)
+    if not item:
+        raise HTTPException(status_code=404, detail="找不到这套房，或者不是你发布的")
+    return {"ok": True, "photo": item, "count": len(photos) + 1}
+
+
+@app.delete("/api/sales/photos/{photo_id}")
+def sales_delete_photo(photo_id: int, request: Request):
+    agent = _require_active_agent(request)
+    if not sales_db.delete_photo(photo_id, agent["id"]):
+        raise HTTPException(status_code=404, detail="找不到这张照片")
+    return {"ok": True}
+
+
+@app.get("/api/admin/summary")
+def admin_summary(request: Request):
+    _require_admin(request)
+    if sales_db is None:
+        return {"ok": False, "reason": "module_missing"}
+    return {"ok": True, **sales_db.admin_summary()}
+
+
+@app.get("/api/admin/listings")
+def admin_listings(request: Request, status: str = "pending", limit: int = 50):
+    _require_admin(request)
+    if sales_db is None:
+        raise HTTPException(status_code=503, detail="销售模块未加载")
+    if status == "pending":
+        return {"ok": True, "items": sales_db.pending_listings(limit)}
+    if status == "active":
+        rows = data_layer.search_listings("l.status = 'active' AND l.source_kind = 'agent'", {},
+                                          "newest", int(limit), 0)
+        return {"ok": True, "items": rows}
+    return {"ok": True, "items": []}
+
+
+@app.post("/api/admin/listings/{listing_id}/review")
+def admin_review_listing(listing_id: int, body: ListingReviewBody, request: Request):
+    admin = _require_admin(request)
+    if not sales_db.review_listing(listing_id, body.action, body.note, admin["id"]):
+        raise HTTPException(status_code=404, detail="找不到这套房")
+    try:
+        row = sales_db.get_listing_full(listing_id) or {}
+        if row.get("agent_id"):
+            name = row.get("community") or "这套房"
+            if body.action == "approve":
+                title, body_text = "房源审核通过", "「%s」已经上架，买家可以搜到、可以联系你。" % name
+            else:
+                title = "房源审核未通过"
+                body_text = "「%s」被驳回：%s。改完可以重新提交。" % (name, body.note or "资料不完整")
+            data_layer.add_notification(int(row["agent_id"]), title, body_text)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True}
+
+
+@app.get("/api/admin/agents")
+def admin_agents(request: Request, status: str = "pending", limit: int = 50):
+    _require_admin(request)
+    if sales_db is None:
+        raise HTTPException(status_code=503, detail="销售模块未加载")
+    rows = sales_db.list_agents(status, limit)
+    for r in rows:
+        r["phone_masked"] = sms.mask_phone(r.get("phone") or "")
+        r.pop("phone", None)
+    return {"ok": True, "items": rows}
+
+
+@app.post("/api/admin/agents/{user_id}/review")
+def admin_review_agent(user_id: int, body: AgentReviewBody, request: Request):
+    admin = _require_admin(request)
+    if not sales_db.review_agent(user_id, body.action, body.note, admin["id"]):
+        raise HTTPException(status_code=404, detail="找不到这个销售申请")
+    try:
+        if body.action == "approve":
+            data_layer.add_notification(
+                int(user_id), "销售资料已通过",
+                "你现在可以上传房源了：我的 → 销售中心 → 上传房源。照片至少一张，提交后等平台审核。")
+        else:
+            data_layer.add_notification(
+                int(user_id), "销售资料未通过",
+                "平台备注：" + (body.note or "资料无法核实") + "。可以在销售中心修改后重新提交。")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True}
+
+
+@app.get("/api/auth/sms/status")
+def auth_sms_status():
+    """给前端/运维看的短信通道状态：配了没有、走哪条路、还缺什么。"""
+    p = sms.provider()
+    tips = {
+        "none": "未配置。个人可先走阿里云「短信认证」（免资质、免签名模板）："
+                "设置 SMS_PROVIDER=aliyun_pnvs + ALIYUN_PNVS_* 四个环境变量。",
+        "dev": "开发模式：不真发短信。上线前必须换成真实通道。",
+        "aliyun_pnvs": "阿里云短信认证（个人可用，预置签名模板）。",
+        "smsbao": "短信宝（公共签名，个人可开）。",
+        "webhook": "自建中转：任何服务商都能接进来。",
+    }
+    return {"ok": True, "provider": p, "configured": sms.configured(),
+            "dev_code_allowed": sms.allow_dev_code(), "tip": tips.get(p, "未知通道")}
+
+
 if __name__ == "__main__":
+
     import uvicorn
 
     uvicorn.run(app, host="127.0.0.1", port=8000)
