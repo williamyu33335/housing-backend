@@ -120,7 +120,8 @@ def match_listings(rows, budget_wan: float = 0.0, target_area_sqm: float = 0.0,
                    public_share: float = 0.15, price_tol: float = 0.10,
                    area_tol: float = 0.15, limit: int = 20,
                    amenity_by_coord: dict | None = None, pref: str = "commute",
-                   amenity_weight: float = 0.12) -> dict:
+                   amenity_weight: float = 0.12,
+                   inventory: dict | None = None) -> dict:
     """在真实房源里按"总价±10% / 套内±15%"找对得上的房子。
 
     budget_wan=0 表示用户没填总价（只看面积）；target_area_sqm=0 表示没填面积。
@@ -129,6 +130,10 @@ def match_listings(rows, budget_wan: float = 0.0, target_area_sqm: float = 0.0,
     amenity_by_coord（V8.10）：{"22.85356,108.39446": {..., "scores": {...}}}。
     便利分只做排序里的润色（权重 0.12），预算贴合度永远是第一约束——
     这是豆包的提醒：很多推荐算法翻车，就是把配套权重拉太高，让"钱"变成次要条件。
+
+    inventory（V12）：全城房源统计（n / min_wan / max_wan）。调用方可能先在
+    SQL 里按预算区间收窄了 rows；这时"库里有多少套"要用全城口径，
+    不能拿收窄后的池子冒充全城。
     """
     budget_wan = _num(budget_wan)
     target_area_sqm = _num(target_area_sqm)
@@ -152,6 +157,17 @@ def match_listings(rows, budget_wan: float = 0.0, target_area_sqm: float = 0.0,
     }
 
     if not pool:
+        if inventory and int(inventory.get("n") or 0) > 0:
+            result["reason"] = "no_match"
+            result["pool"] = {
+                "n": int(inventory["n"]),
+                "min_wan": round(float(inventory.get("min_wan") or 0), 1),
+                "max_wan": round(float(inventory.get("max_wan") or 0), 1),
+            }
+            result["message"] = "库里 %d 套在售，总价 %s~%s 万；你要的 %s 万（±%d%%）里一套都没有。" % (
+                int(inventory["n"]), result["pool"]["min_wan"], result["pool"]["max_wan"],
+                round(budget_wan, 1), int(price_tol * 100))
+            return result
         result["reason"] = "no_pool"
         result["message"] = "这个城市还没有入库房源。我们不编数据，所以这里就是空的。"
         return result
@@ -159,12 +175,20 @@ def match_listings(rows, budget_wan: float = 0.0, target_area_sqm: float = 0.0,
     prices = [_num(r["total_price"]) / 10000.0 for r in pool]
     lives = [live_area_of(r, public_share) for r in pool]
     lives = [x for x in lives if x > 0]
-    result["pool"].update({
-        "min_wan": round(min(prices), 1),
-        "max_wan": round(max(prices), 1),
-    })
-    if lives:
-        result["pool"].update({"min_live": round(min(lives), 1), "max_live": round(max(lives), 1)})
+    if inventory and int(inventory.get("n") or 0) > 0:
+        # 全城口径（调用方在 SQL 里收窄了 rows，这里不能拿收窄后的池子冒充全城）
+        result["pool"] = {
+            "n": int(inventory["n"]),
+            "min_wan": round(float(inventory.get("min_wan") or 0), 1),
+            "max_wan": round(float(inventory.get("max_wan") or 0), 1),
+        }
+    else:
+        result["pool"].update({
+            "min_wan": round(min(prices), 1),
+            "max_wan": round(max(prices), 1),
+        })
+        if lives:
+            result["pool"].update({"min_live": round(min(lives), 1), "max_live": round(max(lives), 1)})
 
     if budget_wan <= 0 and target_area_sqm <= 0:
         result["reason"] = "no_budget"

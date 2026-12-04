@@ -79,6 +79,39 @@ def amenity_map() -> Dict[str, dict]:
             logging.warning("读取房源级周边数据失败（%s）：%s", path, e)
     return {}
 
+# =====================================================================
+# V12.2 轻量响应缓存（进程内，TTL 秒级）
+# ---------------------------------------------------------------------
+# 为什么：Neon 在新加坡，一次查询 0.5~1.5 秒；同样的筛选/匹配/周边，
+# 用户来回点两下就要再算一遍。数据本身分钟级不变，缓存 30~300 秒足够。
+# 多 worker 各自一份，不影响正确性；写操作（发布/审核）后最多等一个 TTL。
+# =====================================================================
+_CACHE: Dict[str, tuple[float, Any]] = {}
+
+
+def _cache_get(key: str):
+    hit = _CACHE.get(key)
+    if not hit:
+        return None
+    ttl, ts, val = hit
+    if time.time() - ts > ttl:
+        _CACHE.pop(key, None)
+        return None
+    return val
+
+
+def _cache_set(key: str, val, ttl: float = 30.0):
+    if len(_CACHE) > 256:
+        now = time.time()
+        for k, (t, ts, _v) in list(_CACHE.items()):
+            if now - ts > t:
+                _CACHE.pop(k, None)
+        if len(_CACHE) > 256:
+            _CACHE.clear()
+    _CACHE[key] = (ttl, time.time(), val)
+    return val
+
+
 # 日志配置
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
@@ -2074,6 +2107,11 @@ def api_listings_match(req: ListingMatchRequest):
              if req.public_share_pct is not None and req.public_share_pct >= 0
              else DEFAULT_PUBLIC_SHARE.get(house_type, DEFAULT_PUBLIC_SHARE["unspecified"]))
 
+    mkey = "match|" + json.dumps(req.model_dump(), ensure_ascii=False, sort_keys=True)
+    cached = _cache_get(mkey)
+    if cached is not None:
+        return cached
+
     if not (data_layer and data_layer.enabled()):
         return {"code": 200, "data": [], "count": 0, "reason": "no_db",
                 "message": "数据库没连上，房源匹配暂时不可用（这不是没有房子）。",
@@ -2094,30 +2132,67 @@ def api_listings_match(req: ListingMatchRequest):
                 "message": "读房源表失败：" + str(e), "pool": {"n": 0}, "band": {},
                 "nearest": [], "fallback": True}
 
+    # 全城概况 + 房源级便利分都已经随房源池一次带回来（少两次 Neon 往返）
     inventory = None
-    try:
-        stats = data_layer.listing_stats(city_code=req.city_code)
-        if stats:
-            s = stats[0]
-            inventory = {"n": int(s.get("n") or 0),
-                         "min_wan": float(s.get("min_price") or 0) / 10000.0,
-                         "max_wan": float(s.get("max_price") or 0) / 10000.0}
-    except Exception:  # noqa: BLE001
-        inventory = None
+    amenity_by_coord = {}
+    if rows:
+        r0 = rows[0]
+        try:
+            if r0.get("inv_n"):
+                inventory = {"n": int(r0["inv_n"]),
+                             "min_wan": float(r0.get("inv_min") or 0) / 10000.0,
+                             "max_wan": float(r0.get("inv_max") or 0) / 10000.0}
+        except Exception:  # noqa: BLE001
+            inventory = None
+        for r in rows:
+            lat, lng = r.get("lat"), r.get("lng")
+            if lat is None or lng is None:
+                continue
+            key = "%.5f,%.5f" % (float(lat), float(lng))
+            if r.get("amenity_scores"):
+                amenity_by_coord[key] = {"scores": r["amenity_scores"]}
+    else:
+        # 预算区间内一套都没有时，才补一次全城统计（用来把"库里有多少套"说对）
+        try:
+            stats = data_layer.listing_stats(city_code=req.city_code)
+            if stats:
+                s = stats[0]
+                inventory = {"n": int(s.get("n") or 0),
+                             "min_wan": float(s.get("min_price") or 0) / 10000.0,
+                             "max_wan": float(s.get("max_price") or 0) / 10000.0}
+        except Exception:  # noqa: BLE001
+            inventory = None
 
-    res = match_listings(
-        rows,
-        budget_wan=req.budget_wan,
-        target_area_sqm=req.target_area_sqm,
-        public_share=share,
-        price_tol=req.price_tol,
-        area_tol=req.area_tol,
-        limit=req.limit,
-        amenity_by_coord=amenity_map(),
-        pref=req.pref if req.pref in ("commute", "family", "leisure") else "commute",
-        amenity_weight=req.amenity_weight,
-        inventory=inventory,
-    )
+    try:
+        res = match_listings(
+            rows,
+            budget_wan=req.budget_wan,
+            target_area_sqm=req.target_area_sqm,
+            public_share=share,
+            price_tol=req.price_tol,
+            area_tol=req.area_tol,
+            limit=req.limit,
+            amenity_by_coord=amenity_by_coord,
+            pref=req.pref if req.pref in ("commute", "family", "leisure") else "commute",
+            amenity_weight=req.amenity_weight,
+            inventory=inventory,
+        )
+    except TypeError:
+        # 兼容旧版 listings_match.py（不认 inventory）：少一次全城口径，
+        # 但不让整个匹配接口 500。上线时仍应把 listings_match.py 一起传。
+        logging.warning("listings_match 版本偏旧，降级为不带 inventory 调用")
+        res = match_listings(
+            rows,
+            budget_wan=req.budget_wan,
+            target_area_sqm=req.target_area_sqm,
+            public_share=share,
+            price_tol=req.price_tol,
+            area_tol=req.area_tol,
+            limit=req.limit,
+            amenity_by_coord=amenity_by_coord,
+            pref=req.pref if req.pref in ("commute", "family", "leisure") else "commute",
+            amenity_weight=req.amenity_weight,
+        )
     res.update({
         "code": 200,
         "data": res.pop("matched"),
@@ -2125,7 +2200,8 @@ def api_listings_match(req: ListingMatchRequest):
         "city_code": req.city_code,
         "source_note": "价格是挂牌价，不是成交价；坐标只到「区」的会标区位中心近似。",
     })
-    return res
+    res.pop("code", None)
+    return _cache_set(mkey, res, ttl=30)
 
 
 # =====================================================================
@@ -2261,6 +2337,10 @@ def api_poi_around(lat: float, lng: float, radius: int = 1500,
 
     if not (data_layer and data_layer.enabled()):
         return {"ok": False, "items": [], "message": "数据库没连上，本地 POI 库不可用"}
+    pkey = "poi|%.5f|%.5f|%s|%d" % (lat, lng, ",".join(sorted(want)), per_kind)
+    cached = _cache_get(pkey)
+    if cached is not None:
+        return cached
     try:
         rows = data_layer.pois_near(lat, lng, want,
                                     per_kind=max(1, min(int(per_kind or 6), 12)))
@@ -2293,7 +2373,7 @@ def api_poi_around(lat: float, lng: float, radius: int = 1500,
     counts = {k: {"label": v["label"], "n": v["n"], "near": v["near"],
                   "count": len(v["items"])} for k, v in by_kind.items()}
     flat.sort(key=lambda x: x.get("distance") or 0)
-    return {
+    result = {
         "ok": True, "radius": radius,
         "kinds": {k: {"label": v["label"]} for k, v in by_kind.items()},
         "by_kind": by_kind, "counts": counts, "items": flat,
@@ -2301,6 +2381,7 @@ def api_poi_around(lat: float, lng: float, radius: int = 1500,
         "poi_count": len(rows),
         "distance_note": "直线距离，不是步行时间；来自本地 POI 库（高德历史采集），库里没有的设施可能把距离估大",
     }
+    return _cache_set(pkey, result, ttl=300)
 
 
 @app.get("/api/commute")
@@ -2669,16 +2750,14 @@ def chats_messages(chat_id: int, after_id: int = 0, limit: int = 50, request: Re
 def chats_send(chat_id: int, body: ChatSendBody, request: Request):
     user = _require_user(request)
     _need_db()
-    items = data_layer.list_chat_messages(chat_id, user["id"], after_id=0, limit=1)
-    if items is None:
-        raise HTTPException(status_code=403, detail="你不在这个会话里")
     text = accounts.clean_message(body.text)
     if not text:
         raise HTTPException(status_code=400, detail="消息不能是空的")
     _rate_limit(str(user["id"]))
-    msg = data_layer.add_chat_message(chat_id, user["id"], text)
+    # 一条 SQL 完成成员校验 + 写入 + 会话时间更新（少两次 Neon 往返）
+    msg = data_layer.send_chat_message(chat_id, user["id"], text)
     if not msg:
-        raise HTTPException(status_code=500, detail="消息没发出去，稍后再试")
+        raise HTTPException(status_code=403, detail="你不在这个会话里，或者消息没发出去")
     return {"ok": True, "message": msg}
 
 
@@ -2741,6 +2820,16 @@ def api_listings_search(
     sort_key = sort if sort in ls.SORTABLE else "default"
     offset = max(0, int(offset or 0))
     limit = max(1, min(int(limit or 20), ls.MAX_LIMIT))
+    cache_key = "search|" + json.dumps({
+        "city": city_code, "d": districts, "b": blocks,
+        "p": [min_price_wan, max_price_wan], "u": [min_unit_price, max_unit_price],
+        "a": [min_area, max_area], "r": rooms, "rg": rooms_gte,
+        "h": house_type, "q": q, "s": sort_key, "o": offset, "l": limit,
+        "f": bool(with_facets),
+    }, ensure_ascii=False, sort_keys=True)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
     base_kwargs = dict(city_code=city_code or "450100", min_price_wan=min_price_wan,
                        max_price_wan=max_price_wan, min_unit_price=min_unit_price,
                        max_unit_price=max_unit_price, min_area=min_area, max_area=max_area,
@@ -2761,7 +2850,7 @@ def api_listings_search(
         logging.warning("房源检索失败：%s", e)
         return {"ok": False, "reason": "error", "items": [], "total": 0, "message": str(e)}
     items = [ls.normalize_row(r) for r in rows]
-    return {
+    result = {
         "ok": True,
         "items": items, "total": total, "offset": offset, "limit": limit,
         "has_more": offset + len(items) < total,
@@ -2772,6 +2861,7 @@ def api_listings_search(
                     "house_type": house_type},
         "note": "价格是挂牌价（不是成交价）；坐标只到区/板块的会标区位中心近似。",
     }
+    return _cache_set(cache_key, result, ttl=25)
 
 
 @app.get("/api/listings/facets")
@@ -2796,6 +2886,14 @@ def api_listings_facets(
     """
     if ls is None or not (data_layer and data_layer.enabled()):
         return {"ok": False, "reason": "no_db", "facets": {"districts": [], "blocks": []}}
+    fkey = "facets|" + json.dumps({
+        "city": city_code, "p": [min_price_wan, max_price_wan],
+        "u": [min_unit_price, max_unit_price], "a": [min_area, max_area],
+        "r": rooms, "rg": rooms_gte, "h": house_type, "q": q,
+    }, ensure_ascii=False, sort_keys=True)
+    cached = _cache_get(fkey)
+    if cached is not None:
+        return cached
     where, params = ls.build_where(
         city_code=city_code or "450100",
         districts=None, blocks=None,
@@ -2806,7 +2904,7 @@ def api_listings_facets(
         rooms_gte=rooms_gte, house_type=house_type, q=q,
     )
     try:
-        return {"ok": True, "facets": data_layer.listing_facets(where, params)}
+        return _cache_set(fkey, {"ok": True, "facets": data_layer.listing_facets(where, params)}, ttl=60)
     except Exception as e:  # noqa: BLE001
         logging.warning("房源聚合失败：%s", e)
         return {"ok": False, "reason": "error", "message": str(e),

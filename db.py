@@ -240,10 +240,12 @@ def list_listings_map(city_code=None, limit: int = 400) -> list[dict]:
 
 def list_listings_pool(city_code=None, min_price=None, max_price=None,
                        limit: int = 3000) -> list[dict]:
-    """匹配用的轻量房源池：只取"和预算/面积/位置有关"的列。
+    """匹配用的轻量房源池：价格/面积/居室/区位/坐标 + 房源级便利分 + 全城概况。
 
-    为什么不用 list_listings：那条 SQL 为了兼容老字段，每行都做一次 to_jsonb(l)，
-    1725 行时要几十秒。匹配只需要价格、面积、居室、区位、坐标。
+    为什么一条 SQL 全带上：
+      Neon 在新加坡，一次往返 1~7 秒。匹配原本要打三条查询（房源池、便利分、
+      全城统计），冷的时候 30 秒。这里用 LATERAL 带便利分、用标量子查询带
+      全城统计，匹配只要一次往返。
     """
     return _query("""
         SELECT l.id,
@@ -259,9 +261,27 @@ def list_listings_pool(city_code=None, min_price=None, max_price=None,
                CASE WHEN l.lat IS NOT NULL THEN 'exact'
                     WHEN d.id IS NOT NULL THEN 'district'
                     ELSE 'none' END    AS geo_level,
-               l.source, l.url
+               l.source, l.url,
+               a.scores               AS amenity_scores,
+               (SELECT count(*)::int FROM listings x
+                 WHERE x.city_code = %(city_code)s AND x.status = 'active') AS inv_n,
+               (SELECT min(x.total_price)::float FROM listings x
+                 WHERE x.city_code = %(city_code)s AND x.status = 'active') AS inv_min,
+               (SELECT max(x.total_price)::float FROM listings x
+                 WHERE x.city_code = %(city_code)s AND x.status = 'active') AS inv_max
           FROM listings l
           LEFT JOIN districts d ON d.id = l.district_id
+          LEFT JOIN LATERAL (
+              SELECT p.scores
+                FROM listing_amenities p
+               WHERE l.lat IS NOT NULL AND l.lng IS NOT NULL
+                 AND p.geom IS NOT NULL
+                 AND ST_DWithin(p.geom::geography,
+                                ST_SetSRID(ST_MakePoint(l.lng, l.lat), 4326)::geography, 3)
+               ORDER BY ST_Distance(p.geom::geography,
+                                    ST_SetSRID(ST_MakePoint(l.lng, l.lat), 4326)::geography)
+               LIMIT 1
+          ) a ON TRUE
          WHERE (%(city_code)s::text IS NULL OR l.city_code = %(city_code)s)
            AND l.status = 'active'
            AND (%(min_price)s::numeric IS NULL OR l.total_price >= %(min_price)s)
@@ -311,6 +331,23 @@ def pois_near(lat: float, lng: float, kinds: list[str], per_kind: int = 6) -> li
          ORDER BY w.kind, distance
     """, {"kinds": ks, "radii": rs, "lat": lat, "lng": lng,
           "per_kind": max(1, min(int(per_kind or 6), 25))})
+
+
+def amenity_scores_for(coords: list[str]) -> dict:
+    """按坐标批量取便利分（listing_amenities），给匹配接口用。
+
+    以前匹配用的是 frontend/amenities_listings.json（只有 6 个坐标），
+    所以绝大多数房源只能显示"片区级"；现在直接读库里的 777 个坐标。
+    """
+    keys = [c for c in (coords or []) if c]
+    if not keys:
+        return {}
+    rows = _query("""
+        SELECT coord_key, scores, data FROM listing_amenities
+         WHERE coord_key = ANY(%(keys)s)
+    """, {"keys": keys})
+    return {r["coord_key"]: {"scores": r.get("scores") or {}, "data": r.get("data") or {}}
+            for r in rows}
 
 
 def listing_stats(city_code=None) -> list[dict]:
@@ -1036,6 +1073,45 @@ def mark_chat_read(conversation_id: int, user_id: int) -> None:
 
 
 # ---------------- 系统通知 ----------------
+def send_chat_message(conversation_id: int, from_user: int, text: str) -> dict | None:
+    """一条 SQL 完成"校验成员 + 插消息 + 更新会话时间"。
+
+    以前发一条消息要三次 Neon 往返（查成员、插消息、更新会话），
+    在中国访问一次 1~3 秒，用户会以为卡住了。
+    """
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    WITH ok AS (
+                        SELECT c.id FROM app_conversations c
+                         WHERE c.id = %s AND %s IN (c.user_a, c.user_b)
+                    ), ins AS (
+                        INSERT INTO app_chat_messages (conversation_id, from_user, text)
+                        SELECT id, %s, %s FROM ok
+                        RETURNING id, conversation_id, from_user, text, created_at
+                    ), upd AS (
+                        UPDATE app_conversations SET last_at = now()
+                         WHERE id IN (SELECT conversation_id FROM ins)
+                        RETURNING id
+                    )
+                    SELECT id, conversation_id, from_user, text, created_at FROM ins
+                """, (int(conversation_id), int(from_user), int(from_user), text))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                d["id"] = int(d["id"])
+                d["conversation_id"] = int(d["conversation_id"])
+                d["from_user"] = int(d["from_user"])
+                d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
+                return d
+    finally:
+        conn.close()
+
+
 def add_notification(user_id: int, title: str, body: str, kind: str = "system") -> None:
     conn = _connect()
     try:
