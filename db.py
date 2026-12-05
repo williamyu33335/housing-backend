@@ -1329,7 +1329,11 @@ def search_groups(q: str, me_id: int, limit: int = 20) -> list[dict]:
                              WHERE m.conversation_id = c.id) AS n,
                            EXISTS (SELECT 1 FROM app_chat_members m2
                                     WHERE m2.conversation_id = c.id
-                                      AND m2.user_id = %(me)s) AS joined
+                                      AND m2.user_id = %(me)s) AS joined,
+                           EXISTS (SELECT 1 FROM app_group_join_requests r2
+                                    WHERE r2.conversation_id = c.id
+                                      AND r2.user_id = %(me)s
+                                      AND r2.status = 'pending') AS pending
                       FROM app_conversations c
                      WHERE c.kind = 'group'
                        AND (c.code = %(q)s OR c.title ILIKE '%%' || %(q)s || '%%')
@@ -1346,6 +1350,7 @@ def search_groups(q: str, me_id: int, limit: int = 20) -> list[dict]:
                         "notice": d.get("notice") or "",
                         "member_count": int(d.get("n") or 0),
                         "joined": bool(d.get("joined")),
+                        "pending": bool(d.get("pending")),
                     })
                 return out
     finally:
@@ -1388,6 +1393,130 @@ def join_group(conversation_id: int, user_id: int) -> dict | None:
                 return {"id": int(conversation_id), "title": r.get("title") or "",
                         "code": r.get("code") or "", "joined": added,
                         "already": not added}
+    finally:
+        conn.close()
+
+
+def request_join_group(conversation_id: int, user_id: int) -> dict | None:
+    """申请加入群：写一条 pending 申请；已经是成员/已申请返回状态。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, title, code, user_a FROM app_conversations
+                     WHERE id = %s AND kind = 'group'
+                """, (int(conversation_id),))
+                g = cur.fetchone()
+                if not g:
+                    return None
+                cur.execute("""
+                    SELECT 1 FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(user_id)))
+                if cur.fetchone():
+                    return {"joined": True, "pending": False, "id": int(conversation_id),
+                            "title": g.get("title") or ""}
+                cur.execute("""
+                    INSERT INTO app_group_join_requests (conversation_id, user_id, status)
+                    VALUES (%s, %s, 'pending')
+                    ON CONFLICT (conversation_id, user_id)
+                    DO UPDATE SET status = 'pending', updated_at = now()
+                    RETURNING id
+                """, (int(conversation_id), int(user_id)))
+                rid = cur.fetchone()
+                cur.execute("""
+                    UPDATE app_conversations SET last_at = now() WHERE id = %s
+                """, (int(conversation_id),))
+                return {"joined": False, "pending": True, "request_id": int(rid["id"]),
+                        "id": int(conversation_id), "title": g.get("title") or "",
+                        "owner_id": int(g["user_a"])}
+    finally:
+        conn.close()
+
+
+def list_join_requests(conversation_id: int, user_id: int) -> list[dict] | None:
+    """群主查看待审申请；不是群主返回 None。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT 1 FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s AND role = 'owner'
+                """, (int(conversation_id), int(user_id)))
+                if not cur.fetchone():
+                    return None
+                cur.execute("""
+                    SELECT r.id, r.user_id, r.created_at, u.nickname, u.city, u.bio,
+                           u.avatar_updated_at
+                      FROM app_group_join_requests r
+                      JOIN app_users u ON u.id = r.user_id
+                     WHERE r.conversation_id = %s AND r.status = 'pending'
+                     ORDER BY r.created_at ASC
+                """, (int(conversation_id),))
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    out.append({
+                        "id": int(d["id"]),
+                        "user_id": int(d["user_id"]),
+                        "nickname": d.get("nickname") or "用户",
+                        "city": d.get("city") or "",
+                        "bio": d.get("bio") or "",
+                        "avatar_at": _iso(d.get("avatar_updated_at")),
+                        "created_at": _iso(d.get("created_at")),
+                    })
+                return out
+    finally:
+        conn.close()
+
+
+def review_join_request(conversation_id: int, owner: int, request_id: int,
+                        approve: bool) -> dict | None:
+    """群主通过/拒绝入群申请。通过时补成员 + 系统消息，并返回申请人 id 供通知。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT 1 FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s AND role = 'owner'
+                """, (int(conversation_id), int(owner)))
+                if not cur.fetchone():
+                    return None
+                cur.execute("""
+                    SELECT r.id, r.user_id, u.nickname
+                      FROM app_group_join_requests r JOIN app_users u ON u.id = r.user_id
+                     WHERE r.id = %s AND r.conversation_id = %s AND r.status = 'pending'
+                """, (int(request_id), int(conversation_id)))
+                row = cur.fetchone()
+                if not row:
+                    return {"ok": False, "reason": "gone"}
+                uid = int(row["user_id"])
+                status = "approved" if approve else "rejected"
+                cur.execute("""
+                    UPDATE app_group_join_requests SET status = %s, updated_at = now()
+                     WHERE id = %s
+                """, (status, int(request_id)))
+                if approve:
+                    cur.execute("""
+                        INSERT INTO app_chat_members (conversation_id, user_id, role)
+                        VALUES (%s, %s, 'member')
+                        ON CONFLICT DO NOTHING
+                    """, (int(conversation_id), uid))
+                    cur.execute("""
+                        INSERT INTO app_chat_messages (conversation_id, from_user, text, kind)
+                        VALUES (%s, %s, %s, 'system')
+                    """, (int(conversation_id), int(owner),
+                          (row.get("nickname") or "成员") + " 加入了群聊"))
+                    cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
+                                (int(conversation_id),))
+                return {"ok": True, "user_id": uid, "nickname": row.get("nickname") or "用户",
+                        "status": status}
     finally:
         conn.close()
 

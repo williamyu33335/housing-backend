@@ -2870,6 +2870,61 @@ def api_group_search(request: Request, q: str = "", limit: int = 20):
     return {"ok": True, "items": data_layer.search_groups(q, user["id"], limit)}
 
 
+class JoinReviewBody(BaseModel):
+    approve: bool = True
+
+
+@app.post("/api/chats/{chat_id}/apply")
+def api_chat_apply(chat_id: int, request: Request):
+    """申请加入群：不直接进，等群主审。"""
+    user = _require_user(request)
+    _need_db()
+    r = data_layer.request_join_group(chat_id, user["id"])
+    if r is None:
+        raise HTTPException(status_code=404, detail="群不存在，或者不是群聊")
+    if r.get("joined"):
+        return {"ok": True, "joined": True, "pending": False}
+    if r.get("owner_id"):
+        try:
+            data_layer.add_notification(
+                int(r["owner_id"]), "新的入群申请",
+                (user.get("nickname") or "有人") + " 申请加入「" + (r.get("title") or "群聊") + "」",
+                "group_join")
+        except Exception:  # noqa: BLE001
+            pass
+    return {"ok": True, "joined": False, "pending": True, "request_id": r.get("request_id")}
+
+
+@app.get("/api/chats/{chat_id}/requests")
+def api_chat_requests(chat_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    rows = data_layer.list_join_requests(chat_id, user["id"])
+    if rows is None:
+        raise HTTPException(status_code=403, detail="只有群主能看待审申请")
+    return {"ok": True, "items": rows}
+
+
+@app.post("/api/chats/{chat_id}/requests/{rid}")
+def api_chat_review(chat_id: int, rid: int, body: JoinReviewBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    r = data_layer.review_join_request(chat_id, user["id"], rid, body.approve)
+    if r is None:
+        raise HTTPException(status_code=403, detail="只有群主能审")
+    if not r.get("ok"):
+        raise HTTPException(status_code=404, detail="这条申请已经处理过了")
+    try:
+        data_layer.add_notification(
+            int(r["user_id"]),
+            "入群申请" + ("通过" if body.approve else "未通过"),
+            "你申请加入的群" + ("已通过，可以开始聊天了" if body.approve else "没有通过"),
+            "group_join")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, **r}
+
+
 @app.post("/api/chats/{chat_id}/join")
 def api_chat_join(chat_id: int, request: Request):
     user = _require_user(request)
