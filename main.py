@@ -3657,7 +3657,7 @@ _ALLOWED_AUDIO = ("audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg", "audio/w
 def _decode_voice(data_url: str, mime_hint: str = "") -> tuple[bytes, str]:
     """语音：只收浏览器能录的几种格式，单条上限 2MB（约 2 分钟）。"""
     raw = (data_url or "").strip()
-    mime = (mime_hint or "").strip().lower()
+    mime = (mime_hint or "").strip().lower().split(";")[0].strip()
     if raw.startswith("data:"):
         head, _, raw = raw.partition(",")
         if not mime:

@@ -88,3 +88,23 @@ CREATE INDEX IF NOT EXISTS idx_user_records_recent
 
 -- ---------- 5. 群公告（V14.1） ----------
 ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS notice TEXT;
+
+-- ---------- 6. 群码（V14.2） ----------
+ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS code TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_code ON app_conversations (code) WHERE code IS NOT NULL;
+-- 老群补一个 6 位群码（只补群聊）
+UPDATE app_conversations SET code = lpad((100000 + floor(random() * 899999))::int::text, 6, '0')
+ WHERE kind = 'group' AND code IS NULL;
+
+-- ---------- 7. 入群申请（V14.3） ----------
+CREATE TABLE IF NOT EXISTS app_group_join_requests (
+    id              BIGSERIAL PRIMARY KEY,
+    conversation_id BIGINT NOT NULL REFERENCES app_conversations(id) ON DELETE CASCADE,
+    user_id         BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    status          TEXT NOT NULL DEFAULT 'pending',   -- pending | approved | rejected
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (conversation_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_req_pending
+    ON app_group_join_requests (conversation_id, status, created_at DESC);
