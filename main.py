@@ -38,6 +38,7 @@ from listings_match import match_listings  # V8.6 房源匹配（纯函数，可
 import collect  # V9.1 匿名画像：纯函数，不依赖数据库
 import accounts  # 账号密码哈希 / 用户名与消息校验（纯标准库）
 import sms  # V11.0 短信验证码（provider: none/dev/webhook）
+import media_store  # V14.8 聊天媒体对象存储（COS/S3）
 
 # =====================================================================
 # 🧭 V8.10 房源级周边设施（可选数据）
@@ -3074,6 +3075,22 @@ def api_admin_chats_cleanup(request: Request, months: int = 24, apply: int = 0):
     return {"ok": True, "months": months, "count": n, "applied": bool(apply)}
 
 
+@app.get("/api/admin/media/store")
+def api_admin_media_store(request: Request):
+    """看聊天媒体现在存哪：enabled=false 表示还在数据库 bytea 里。"""
+    _require_admin(request)
+    return {"ok": True, **media_store.status()}
+
+
+@app.post("/api/admin/media/migrate")
+def api_admin_media_migrate(request: Request, limit: int = 100, apply: int = 0):
+    """把数据库里的聊天媒体迁到对象存储（先 apply=0 看数量，再 apply=1）。"""
+    _require_admin(request)
+    _need_db()
+    return {"ok": True, **data_layer.migrate_chat_media_to_cos(
+        limit=max(1, min(500, limit)), do_migrate=bool(apply))}
+
+
 @app.post("/api/admin/media/cleanup")
 def api_admin_media_cleanup(request: Request, days: int = 7, apply: int = 0):
     """给 Render cron 用：清理没有被任何消息引用的聊天媒体。"""
@@ -3178,16 +3195,36 @@ def api_chat_media_upload(chat_id: int, body: ChatMediaBody, request: Request):
     user = _require_user(request)
     _need_db()
     if body.kind == "image":
-        jpeg, w, h = _decode_photo(body.data, max_side=1280)
-        row = data_layer.add_chat_media(chat_id, user["id"], "image", "image/jpeg",
-                                        jpeg, w, h, None)
+        blob, w, h = _decode_photo(body.data, max_side=1280)
+        mime = "image/jpeg"
+        kind = "image"
     elif body.kind == "voice":
         blob, mime = _decode_voice(body.data, body.mime)
-        row = data_layer.add_chat_media(chat_id, user["id"], "voice", mime, blob,
-                                        None, None, max(0, int(body.duration_ms or 0)))
+        kind = "voice"
     else:
         raise HTTPException(status_code=400, detail="kind 只能是 image 或 voice")
+
+    # 优先对象存储；没配置/失败时退回数据库 bytea（本地开发不阻塞）
+    object_key = None
+    if media_store.enabled():
+        key = media_store.new_key(chat_id, mime, kind)
+        if media_store.put(key, blob, mime):
+            object_key = key
+    row = data_layer.add_chat_media(
+        chat_id, user["id"], kind, mime,
+        None if object_key else blob,
+        w if kind == "image" else None,
+        h if kind == "image" else None,
+        max(0, int(body.duration_ms or 0)) if kind == "voice" else None,
+        object_key=object_key,
+        size_bytes=len(blob) if object_key else None,
+    )
     if not row:
+        if object_key:
+            try:
+                media_store.delete(object_key)
+            except Exception:  # noqa: BLE001
+                pass
         raise HTTPException(status_code=403, detail="你不在这个会话里")
     return {"ok": True, "media": row}
 
@@ -3202,12 +3239,19 @@ def api_chat_media(media_id: int, request: Request, t: str = ""):
     row = data_layer.get_chat_media(media_id, user["id"])
     if not row:
         raise HTTPException(status_code=404, detail="没有这张图，或者你不在这个会话里")
-    data = row.get("bytes")
+    data = None
+    if row.get("object_key") and media_store.enabled():
+        data = media_store.get(row["object_key"])
+    if data is None:
+        data = row.get("bytes")
     if isinstance(data, memoryview):
         data = data.tobytes()
+    if not data:
+        raise HTTPException(status_code=404, detail="这个文件已删除")
     return Response(content=data, media_type=row.get("mime") or "application/octet-stream",
                     headers={"Cache-Control": "private, max-age=86400",
-                             "Content-Disposition": "inline"})
+                             "Content-Disposition": "inline",
+                             "Content-Length": str(len(data))})
 
 
 # ---------------- 系统通知 ----------------

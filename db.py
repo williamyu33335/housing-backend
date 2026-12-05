@@ -629,6 +629,9 @@ CREATE TABLE IF NOT EXISTS app_chat_media (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_chat_media_conv ON app_chat_media (conversation_id, id);
+ALTER TABLE app_chat_media ADD COLUMN IF NOT EXISTS object_key TEXT;
+ALTER TABLE app_chat_media ADD COLUMN IF NOT EXISTS size_bytes BIGINT;
+ALTER TABLE app_chat_media ALTER COLUMN bytes DROP NOT NULL;
 CREATE TABLE IF NOT EXISTS app_user_records (
     id         BIGSERIAL PRIMARY KEY,
     user_id    BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -943,16 +946,39 @@ def update_nickname(user_id: int, nickname: str) -> bool:
 
 
 def delete_user_by_phone(phone: str) -> bool:
-    """注销：账号删掉，会话/聊天/通知/照片按外键级联或置空。"""
+    """注销：账号删掉，会话/聊天/通知/照片按外键级联或置空。
+
+    对象存储里的聊天图片/语音不会随外键级联删除，这里先收集 key，删库后再删对象。
+    """
+    keys: list[str] = []
     conn = _connect()
     try:
         with conn:
             _ensure_auth(conn)
             with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT md.object_key
+                      FROM app_chat_media md
+                      JOIN app_conversations c ON c.id = md.conversation_id
+                     WHERE md.object_key IS NOT NULL
+                       AND (c.user_a = (SELECT id FROM app_users WHERE phone = %s)
+                            OR c.user_b = (SELECT id FROM app_users WHERE phone = %s)
+                            OR EXISTS (SELECT 1 FROM app_chat_members m
+                                        WHERE m.conversation_id = c.id
+                                          AND m.user_id = (SELECT id FROM app_users WHERE phone = %s)))
+                """, (str(phone or "").strip(), str(phone or "").strip(), str(phone or "").strip()))
+                keys = [r[0] for r in cur.fetchall() if r[0]]
                 cur.execute("DELETE FROM app_users WHERE phone = %s", (str(phone or "").strip(),))
                 return cur.rowcount > 0
     finally:
         conn.close()
+        if keys:
+            try:
+                import media_store
+                for k in keys:
+                    media_store.delete(k)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def save_sms_code(phone: str, scene: str, code_hash: str, ttl_seconds: int) -> None:
@@ -1885,8 +1911,17 @@ def recall_message(message_id: int, user_id: int, window_seconds: int = 120) -> 
                      WHERE id = %s
                 """, (int(message_id),))
                 if row.get("media_id"):
+                    cur.execute("SELECT object_key FROM app_chat_media WHERE id = %s",
+                                (int(row["media_id"]),))
+                    mk = cur.fetchone()
                     cur.execute("DELETE FROM app_chat_media WHERE id = %s",
                                 (int(row["media_id"]),))
+                    if mk and mk.get("object_key"):
+                        try:
+                            import media_store
+                            media_store.delete(mk["object_key"])
+                        except Exception:  # noqa: BLE001
+                            pass
                 return "ok"
     finally:
         conn.close()
@@ -1894,8 +1929,10 @@ def recall_message(message_id: int, user_id: int, window_seconds: int = 120) -> 
 
 # ---------------- 聊天媒体（图片 / 语音） ----------------
 def add_chat_media(conversation_id: int, user_id: int, kind: str, mime: str,
-                   blob: bytes, width: int | None = None, height: int | None = None,
-                   duration_ms: int | None = None) -> dict | None:
+                   blob: bytes | None, width: int | None = None, height: int | None = None,
+                   duration_ms: int | None = None,
+                   object_key: str | None = None,
+                   size_bytes: int | None = None) -> dict | None:
     conn = _connect()
     try:
         with conn:
@@ -1903,15 +1940,18 @@ def add_chat_media(conversation_id: int, user_id: int, kind: str, mime: str,
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
                     INSERT INTO app_chat_media
-                        (conversation_id, uploader_id, kind, mime, bytes, width, height, duration_ms)
-                    SELECT %(c)s, %(u)s, %(k)s, %(mime)s, %(b)s, %(w)s, %(h)s, %(d)s
+                        (conversation_id, uploader_id, kind, mime, bytes, width, height,
+                         duration_ms, object_key, size_bytes)
+                    SELECT %(c)s, %(u)s, %(k)s, %(mime)s, %(b)s, %(w)s, %(h)s, %(d)s,
+                           %(key)s, %(size)s
                      WHERE EXISTS (
                         SELECT 1 FROM app_chat_members
                          WHERE conversation_id = %(c)s AND user_id = %(u)s
                      )
-                    RETURNING id, kind, mime, width, height, duration_ms
+                    RETURNING id, kind, mime, width, height, duration_ms, object_key, size_bytes
                 """, {"c": int(conversation_id), "u": int(user_id), "k": kind,
-                      "mime": mime, "b": blob, "w": width, "h": height, "d": duration_ms})
+                      "mime": mime, "b": blob, "w": width, "h": height, "d": duration_ms,
+                      "key": object_key, "size": size_bytes})
                 row = cur.fetchone()
                 if not row:
                     return None
@@ -1926,9 +1966,10 @@ def cleanup_stale_conversations(months: int = 24, do_delete: bool = False) -> in
     """清理 N 个月没有动静的会话（用户要求：1~2 年没继续聊/没打开就删）。
 
     last_at 是会话最后活跃时间；删会话会级联删成员、消息、媒体、入群申请。
-    默认只统计，do_delete=True 才真删。
+    默认只统计，do_delete=True 才真删；删之前把对象存储里的媒体 key 也清掉。
     """
     months = max(1, int(months))
+    keys: list[str] = []
     conn = _connect()
     try:
         with conn:
@@ -1942,6 +1983,14 @@ def cleanup_stale_conversations(months: int = 24, do_delete: bool = False) -> in
                 n = int(cur.fetchone()[0])
                 if do_delete:
                     cur.execute(
+                        "SELECT md.object_key FROM app_chat_media md "
+                        "JOIN app_conversations c ON c.id = md.conversation_id "
+                        "WHERE c.last_at < now() - (%s || ' months')::interval "
+                        "AND md.object_key IS NOT NULL",
+                        (months,),
+                    )
+                    keys = [r[0] for r in cur.fetchall() if r[0]]
+                    cur.execute(
                         "DELETE FROM app_conversations "
                         "WHERE last_at < now() - (%s || ' months')::interval",
                         (months,),
@@ -1949,19 +1998,93 @@ def cleanup_stale_conversations(months: int = 24, do_delete: bool = False) -> in
                 return n
     finally:
         conn.close()
+        if keys:
+            try:
+                import media_store
+                for k in keys:
+                    media_store.delete(k)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def migrate_chat_media_to_cos(limit: int = 200, do_migrate: bool = False) -> dict:
+    """把还在 bytea 里的聊天媒体迁到对象存储（幂等，供脚本/管理员接口复用）。"""
+    try:
+        import media_store
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "reason": "media_store 不可用"}
+    if not media_store.enabled():
+        return {"ok": False, "reason": "对象存储未配置（S3_*）"}
+
+    def ext_for(mime: str, kind: str) -> str:
+        m = (mime or "").lower()
+        if kind == "voice":
+            if "mp4" in m or "aac" in m:
+                return "m4a"
+            return "webm"
+        if "png" in m:
+            return "png"
+        return "jpg"
+
+    migrated = failed = 0
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT id, conversation_id, kind, mime, bytes
+                      FROM app_chat_media
+                     WHERE bytes IS NOT NULL AND object_key IS NULL
+                     ORDER BY id LIMIT %s
+                """, (max(1, int(limit)),))
+                rows = cur.fetchall()
+                if not do_migrate:
+                    return {"ok": True, "pending": len(rows), "migrated": 0,
+                            "failed": 0, "dry_run": True}
+                for r in rows:
+                    mid, conv, kind, mime, blob = r
+                    if isinstance(blob, memoryview):
+                        blob = blob.tobytes()
+                    key = f"chat/{int(conv)}/{int(mid)}.{ext_for(mime, kind)}"
+                    if not media_store.put(key, blob, mime):
+                        failed += 1
+                        continue
+                    back = media_store.get(key)
+                    if back is None or len(back) != len(blob):
+                        failed += 1
+                        continue
+                    cur.execute(
+                        "UPDATE app_chat_media SET object_key=%s, size_bytes=%s, bytes=NULL "
+                        "WHERE id=%s", (key, len(blob), int(mid)))
+                    migrated += 1
+                return {"ok": True, "pending": len(rows), "migrated": migrated,
+                        "failed": failed, "dry_run": False}
+    finally:
+        conn.close()
 
 
 def cleanup_orphan_media(days: int = 7, do_delete: bool = False) -> int:
     """清理没有任何消息引用的聊天媒体（撤回后遗留的、上传到一半的）。
 
-    默认只数不删；`do_delete=True` 才真删。供 `cleanup_media.py` 定时调用。
+    默认只数不删；`do_delete=True` 才真删。对象存储里的 key 一起删。
     """
+    keys: list[str] = []
     conn = _connect()
     try:
         with conn:
             _ensure_auth(conn)
             with conn.cursor() as cur:
                 if do_delete:
+                    cur.execute("""
+                        SELECT md.object_key FROM app_chat_media md
+                         WHERE md.created_at < now() - make_interval(days => %s)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM app_chat_messages m WHERE m.media_id = md.id
+                           )
+                           AND md.object_key IS NOT NULL
+                    """, (int(days),))
+                    keys = [r[0] for r in cur.fetchall() if r[0]]
                     cur.execute("""
                         DELETE FROM app_chat_media md
                          WHERE md.created_at < now() - make_interval(days => %s)
@@ -1982,6 +2105,13 @@ def cleanup_orphan_media(days: int = 7, do_delete: bool = False) -> int:
                 return int(row[0] if row else 0)
     finally:
         conn.close()
+        if keys:
+            try:
+                import media_store
+                for k in keys:
+                    media_store.delete(k)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def get_chat_media(media_id: int, user_id: int) -> dict | None:
@@ -1991,7 +2121,8 @@ def get_chat_media(media_id: int, user_id: int) -> dict | None:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    SELECT md.id, md.mime, md.bytes, md.kind, md.duration_ms
+                    SELECT md.id, md.mime, md.bytes, md.object_key, md.size_bytes,
+                           md.kind, md.duration_ms
                       FROM app_chat_media md
                      WHERE md.id = %s
                        AND EXISTS (
