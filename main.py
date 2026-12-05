@@ -2490,6 +2490,7 @@ class RecordBody(BaseModel):
 class GroupBody(BaseModel):
     title: str = Field(default="", max_length=40)
     member_phones: list[str] = []
+    member_ids: list[int] = []
 
 
 class ChatMediaBody(BaseModel):
@@ -2852,6 +2853,33 @@ def _user_soft(request: Request, token_q: str = ""):
     return _current_user(request)
 
 
+@app.get("/api/users/search")
+def api_user_search(request: Request, q: str = "", limit: int = 20):
+    """按手机号 / 昵称 / 城市 / 简介搜人。必须定义在 /users/{id} 之前。"""
+    _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "items": [], "fallback": True}
+    return {"ok": True, "items": data_layer.search_users(q, (_current_user(request) or {}).get("id") or 0, limit)}
+
+
+@app.get("/api/groups/search")
+def api_group_search(request: Request, q: str = "", limit: int = 20):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "items": [], "fallback": True}
+    return {"ok": True, "items": data_layer.search_groups(q, user["id"], limit)}
+
+
+@app.post("/api/chats/{chat_id}/join")
+def api_chat_join(chat_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    r = data_layer.join_group(chat_id, user["id"])
+    if r is None:
+        raise HTTPException(status_code=404, detail="群不存在，或者不是群聊")
+    return {"ok": True, **r}
+
+
 @app.get("/api/users/{user_id}")
 def api_user_profile(user_id: int, request: Request):
     _require_user(request)
@@ -2956,6 +2984,7 @@ class GroupTitleBody(BaseModel):
 
 class GroupMembersBody(BaseModel):
     member_phones: list[str] = []
+    member_ids: list[int] = []
 
 
 class GroupNoticeBody(BaseModel):
@@ -3014,9 +3043,11 @@ def api_chat_add_members(chat_id: int, body: GroupMembersBody, request: Request)
     user = _require_user(request)
     _need_db()
     found = data_layer.find_users_by_phones(body.member_phones)
-    if not found:
-        raise HTTPException(status_code=404, detail="这些手机号里没有已注册的人")
-    added = data_layer.add_group_members(chat_id, user["id"], [int(x["id"]) for x in found])
+    ids = [int(x["id"]) for x in found] + [int(i) for i in (body.member_ids or [])]
+    ids = [i for i in ids if i != int(user["id"])]
+    if not ids:
+        raise HTTPException(status_code=404, detail="没有找到可以拉的人")
+    added = data_layer.add_group_members(chat_id, user["id"], ids)
     if added is None:
         raise HTTPException(status_code=403, detail="你不在这个会话里")
     return {"ok": True, "added": added}
@@ -3063,9 +3094,10 @@ def api_chat_group(body: GroupBody, request: Request):
     user = _require_user(request)
     _need_db()
     found = data_layer.find_users_by_phones(body.member_phones)
-    ids = [int(x["id"]) for x in found]
+    ids = [int(x["id"]) for x in found] + [int(i) for i in (body.member_ids or [])]
+    ids = [i for i in ids if i != int(user["id"])]
     if len(ids) < 1:
-        raise HTTPException(status_code=404, detail="这些手机号里没有已注册的人")
+        raise HTTPException(status_code=404, detail="至少要拉一个已注册的人")
     title = (body.title or "").strip()
     if not title:
         names = [(x.get("nickname") or "用户") for x in found][:3]

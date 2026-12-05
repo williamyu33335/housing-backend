@@ -591,6 +591,8 @@ ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAUL
 ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS title TEXT;
 ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS avatar_media_id BIGINT;
 ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS notice TEXT;
+ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS code TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_code ON app_conversations (code) WHERE code IS NOT NULL;
 ALTER TABLE app_conversations ALTER COLUMN user_b DROP NOT NULL;
 ALTER TABLE app_conversations DROP CONSTRAINT IF EXISTS app_conversations_user_a_user_b_key;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_direct
@@ -1111,8 +1113,13 @@ def open_conversation(me: int, peer: int) -> dict | None:
         conn.close()
 
 
+def _group_code() -> str:
+    import random
+    return "%06d" % random.randint(100000, 999999)
+
+
 def create_group(creator: int, title: str, member_ids: list[int]) -> dict | None:
-    """建群：一次写会话 + 全部成员，再补一条系统消息。"""
+    """建群：一次写会话 + 全部成员，再补一条系统消息。群码 6 位，冲突重试。"""
     ids = []
     for x in [int(creator)] + [int(i) for i in (member_ids or [])]:
         if x not in ids:
@@ -1124,21 +1131,26 @@ def create_group(creator: int, title: str, member_ids: list[int]) -> dict | None
         with conn:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("""
-                    WITH c AS (
-                        INSERT INTO app_conversations (user_a, kind, title)
-                        VALUES (%s, 'group', %s)
-                        RETURNING id, title, kind, last_at, created_at
-                    ), m AS (
-                        INSERT INTO app_chat_members (conversation_id, user_id, role)
-                        SELECT c.id, u, CASE WHEN u = %s THEN 'owner' ELSE 'member' END
-                          FROM c, unnest(%s::bigint[]) AS u
-                        ON CONFLICT DO NOTHING
-                        RETURNING conversation_id
-                    )
-                    SELECT id, title, kind, last_at, created_at FROM c
-                """, (int(creator), title[:40], int(creator), ids))
-                row = cur.fetchone()
+                row = None
+                for _ in range(6):
+                    cur.execute("""
+                        WITH c AS (
+                            INSERT INTO app_conversations (user_a, kind, title, code)
+                            VALUES (%s, 'group', %s, %s)
+                            ON CONFLICT (code) WHERE code IS NOT NULL DO NOTHING
+                            RETURNING id, title, kind, code, last_at, created_at
+                        ), m AS (
+                            INSERT INTO app_chat_members (conversation_id, user_id, role)
+                            SELECT c.id, u, CASE WHEN u = %s THEN 'owner' ELSE 'member' END
+                              FROM c, unnest(%s::bigint[]) AS u
+                            ON CONFLICT DO NOTHING
+                            RETURNING conversation_id
+                        )
+                        SELECT id, title, kind, code, last_at, created_at FROM c
+                    """, (int(creator), title[:40], _group_code(), int(creator), ids))
+                    row = cur.fetchone()
+                    if row:
+                        break
                 if not row:
                     return None
                 conv_id = int(row["id"])
@@ -1150,7 +1162,8 @@ def create_group(creator: int, title: str, member_ids: list[int]) -> dict | None
                     UPDATE app_conversations SET last_at = now() WHERE id = %s
                 """, (conv_id,))
                 return {"id": conv_id, "kind": "group", "title": row["title"],
-                        "member_ids": ids, "created_at": _iso(row["created_at"])}
+                        "code": row.get("code"), "member_ids": ids,
+                        "created_at": _iso(row["created_at"])}
     finally:
         conn.close()
 
@@ -1244,6 +1257,137 @@ def chat_reads(conversation_id: int, user_id: int) -> dict | None:
                     {"id": int(r["user_id"]), "last_read_id": int(r["last_read_id"] or 0)}
                     for r in cur.fetchall()
                 ]}
+    finally:
+        conn.close()
+
+
+def search_users(q: str, me_id: int, limit: int = 20) -> list[dict]:
+    """按手机号 / 昵称 / 城市 / 简介搜人，按匹配度排序。
+
+    只看得到脱敏手机号；返回分值是给前端排序用的，不解释权重。
+    """
+    q = (q or "").strip()
+    if not q:
+        return []
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT u.id, u.nickname, u.bio, u.city, u.phone,
+                           u.avatar_updated_at,
+                           CASE
+                             WHEN u.phone = %(q)s THEN 100
+                             WHEN lower(u.nickname) = lower(%(q)s) THEN 90
+                             WHEN lower(u.nickname) LIKE lower(%(q)s) || '%%' THEN 80
+                             WHEN lower(u.nickname) LIKE '%%' || lower(%(q)s) || '%%' THEN 70
+                             WHEN u.city = %(q)s THEN 60
+                             WHEN lower(coalesce(u.bio, '')) LIKE '%%' || lower(%(q)s) || '%%' THEN 50
+                             WHEN u.phone LIKE %(q)s || '%%' THEN 40
+                             ELSE 10
+                           END AS score
+                      FROM app_users u
+                     WHERE u.id <> %(me)s
+                       AND (u.phone = %(q)s OR u.phone LIKE %(q)s || '%%'
+                            OR lower(u.nickname) LIKE '%%' || lower(%(q)s) || '%%'
+                            OR lower(coalesce(u.bio, '')) LIKE '%%' || lower(%(q)s) || '%%'
+                            OR lower(coalesce(u.city, '')) LIKE '%%' || lower(%(q)s) || '%%')
+                     ORDER BY score DESC, u.last_login DESC NULLS LAST
+                     LIMIT %(lim)s
+                """, {"q": q, "me": int(me_id), "lim": max(1, min(int(limit or 20), 50))})
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    out.append({
+                        "id": int(d["id"]),
+                        "nickname": d.get("nickname") or "用户",
+                        "bio": d.get("bio") or "",
+                        "city": d.get("city") or "",
+                        "phone_masked": _mask_phone(d.get("phone") or ""),
+                        "avatar_at": _iso(d.get("avatar_updated_at")),
+                        "score": int(d.get("score") or 0),
+                    })
+                return out
+    finally:
+        conn.close()
+
+
+def search_groups(q: str, me_id: int, limit: int = 20) -> list[dict]:
+    """按群码或群名搜群。只返回群名/群码/人数，不暴露成员。"""
+    q = (q or "").strip()
+    if not q:
+        return []
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT c.id, c.title, c.code, c.notice,
+                           (SELECT count(*)::int FROM app_chat_members m
+                             WHERE m.conversation_id = c.id) AS n,
+                           EXISTS (SELECT 1 FROM app_chat_members m2
+                                    WHERE m2.conversation_id = c.id
+                                      AND m2.user_id = %(me)s) AS joined
+                      FROM app_conversations c
+                     WHERE c.kind = 'group'
+                       AND (c.code = %(q)s OR c.title ILIKE '%%' || %(q)s || '%%')
+                     ORDER BY (c.code = %(q)s) DESC, n DESC
+                     LIMIT %(lim)s
+                """, {"q": q, "me": int(me_id), "lim": max(1, min(int(limit or 20), 50))})
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    out.append({
+                        "id": int(d["id"]),
+                        "title": d.get("title") or "群聊",
+                        "code": d.get("code") or "",
+                        "notice": d.get("notice") or "",
+                        "member_count": int(d.get("n") or 0),
+                        "joined": bool(d.get("joined")),
+                    })
+                return out
+    finally:
+        conn.close()
+
+
+def join_group(conversation_id: int, user_id: int) -> dict | None:
+    """按群码/群名加入群：已经是成员就返回 joined=False, already=True。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    WITH ok AS (
+                        SELECT id, title, code FROM app_conversations
+                         WHERE id = %s AND kind = 'group'
+                    ), ins AS (
+                        INSERT INTO app_chat_members (conversation_id, user_id, role)
+                        SELECT id, %s, 'member' FROM ok
+                        ON CONFLICT DO NOTHING
+                        RETURNING conversation_id
+                    )
+                    SELECT (SELECT count(*) FROM ok)  AS exists_conv,
+                           (SELECT count(*) FROM ins) AS added,
+                           (SELECT title FROM ok)     AS title,
+                           (SELECT code FROM ok)      AS code
+                """, (int(conversation_id), int(user_id)))
+                r = cur.fetchone()
+                if not r or not int(r.get("exists_conv") or 0):
+                    return None
+                added = bool(int(r.get("added") or 0))
+                if added:
+                    cur.execute("""
+                        INSERT INTO app_chat_messages (conversation_id, from_user, text, kind)
+                        VALUES (%s, %s, '加入了群聊', 'system')
+                    """, (int(conversation_id), int(user_id)))
+                    cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
+                                (int(conversation_id),))
+                return {"id": int(conversation_id), "title": r.get("title") or "",
+                        "code": r.get("code") or "", "joined": added,
+                        "already": not added}
     finally:
         conn.close()
 
@@ -1403,7 +1547,7 @@ def group_info(conversation_id: int, user_id: int) -> dict | None:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    SELECT c.id, c.kind, c.title, c.notice, c.last_at, c.created_at,
+                    SELECT c.id, c.kind, c.title, c.notice, c.code, c.last_at, c.created_at,
                            (SELECT mm.role FROM app_chat_members mm
                              WHERE mm.conversation_id = c.id AND mm.user_id = %s) AS my_role
                       FROM app_conversations c
@@ -1434,6 +1578,7 @@ def group_info(conversation_id: int, user_id: int) -> dict | None:
                     "kind": conv.get("kind") or "direct",
                     "title": conv.get("title") or "",
                     "notice": conv.get("notice") or "",
+                    "code": conv.get("code") or "",
                     "last_at": _iso(conv.get("last_at")),
                     "created_at": _iso(conv.get("created_at")),
                     "my_role": conv["my_role"],
