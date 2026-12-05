@@ -1922,6 +1922,35 @@ def add_chat_media(conversation_id: int, user_id: int, kind: str, mime: str,
         conn.close()
 
 
+def cleanup_stale_conversations(months: int = 24, do_delete: bool = False) -> int:
+    """清理 N 个月没有动静的会话（用户要求：1~2 年没继续聊/没打开就删）。
+
+    last_at 是会话最后活跃时间；删会话会级联删成员、消息、媒体、入群申请。
+    默认只统计，do_delete=True 才真删。
+    """
+    months = max(1, int(months))
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM app_conversations "
+                    "WHERE last_at < now() - (%s || ' months')::interval",
+                    (months,),
+                )
+                n = int(cur.fetchone()[0])
+                if do_delete:
+                    cur.execute(
+                        "DELETE FROM app_conversations "
+                        "WHERE last_at < now() - (%s || ' months')::interval",
+                        (months,),
+                    )
+                return n
+    finally:
+        conn.close()
+
+
 def cleanup_orphan_media(days: int = 7, do_delete: bool = False) -> int:
     """清理没有任何消息引用的聊天媒体（撤回后遗留的、上传到一半的）。
 

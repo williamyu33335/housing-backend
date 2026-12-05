@@ -3065,6 +3065,15 @@ def api_chat_notice(chat_id: int, body: GroupNoticeBody, request: Request):
     return {"ok": True}
 
 
+@app.post("/api/admin/chats/cleanup")
+def api_admin_chats_cleanup(request: Request, months: int = 24, apply: int = 0):
+    """清理 N 个月没动静的会话（默认 24 个月，只统计；apply=1 才删）。"""
+    _require_admin(request)
+    _need_db()
+    n = data_layer.cleanup_stale_conversations(months=max(1, months), do_delete=bool(apply))
+    return {"ok": True, "months": months, "count": n, "applied": bool(apply)}
+
+
 @app.post("/api/admin/media/cleanup")
 def api_admin_media_cleanup(request: Request, days: int = 7, apply: int = 0):
     """给 Render cron 用：清理没有被任何消息引用的聊天媒体。"""
