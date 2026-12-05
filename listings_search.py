@@ -168,7 +168,7 @@ SIMPLE_FROM = """
 """
 
 SELECT_COLS = """
-    l.id, l.city_code,
+    l.id, l.esf_id, l.city_code,
     COALESCE(d.name, l.district_text)      AS district_name,
     l.district_text, l.block, l.community, l.title,
     l.total_price::float                   AS total_price,
