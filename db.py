@@ -1,4 +1,4 @@
-"""
+﻿"""
 V7.0 数据访问层：PostgreSQL + PostGIS
 --------------------------------------------------------------------------
 · 设置 DATABASE_URL 即启用；未设置时所有接口自动回退到内存常量
@@ -576,12 +576,78 @@ CREATE INDEX IF NOT EXISTS idx_app_notif_user ON app_notifications (user_id, id)
 """
 
 
+
+_SOCIAL_DDL = """
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS bio TEXT;
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS city TEXT;
+ALTER TABLE app_users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ;
+CREATE TABLE IF NOT EXISTS app_user_avatars (
+    user_id    BIGINT PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+    mime       TEXT NOT NULL,
+    bytes      BYTEA NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'direct';
+ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS title TEXT;
+ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS avatar_media_id BIGINT;
+ALTER TABLE app_conversations ADD COLUMN IF NOT EXISTS notice TEXT;
+ALTER TABLE app_conversations ALTER COLUMN user_b DROP NOT NULL;
+ALTER TABLE app_conversations DROP CONSTRAINT IF EXISTS app_conversations_user_a_user_b_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_conv_direct
+    ON app_conversations (user_a, user_b) WHERE kind = 'direct';
+CREATE TABLE IF NOT EXISTS app_chat_members (
+    conversation_id BIGINT NOT NULL REFERENCES app_conversations(id) ON DELETE CASCADE,
+    user_id         BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    role            TEXT NOT NULL DEFAULT 'member',
+    joined_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_read_id    BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (conversation_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_members_user ON app_chat_members (user_id);
+INSERT INTO app_chat_members (conversation_id, user_id, role)
+SELECT id, user_a, 'owner' FROM app_conversations WHERE kind = 'direct'
+ON CONFLICT DO NOTHING;
+INSERT INTO app_chat_members (conversation_id, user_id, role)
+SELECT id, user_b, 'member' FROM app_conversations
+ WHERE kind = 'direct' AND user_b IS NOT NULL
+ON CONFLICT DO NOTHING;
+ALTER TABLE app_chat_messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'text';
+ALTER TABLE app_chat_messages ADD COLUMN IF NOT EXISTS payload JSONB;
+ALTER TABLE app_chat_messages ADD COLUMN IF NOT EXISTS media_id BIGINT;
+CREATE TABLE IF NOT EXISTS app_chat_media (
+    id              BIGSERIAL PRIMARY KEY,
+    conversation_id BIGINT NOT NULL REFERENCES app_conversations(id) ON DELETE CASCADE,
+    uploader_id     BIGINT REFERENCES app_users(id) ON DELETE SET NULL,
+    kind            TEXT NOT NULL,
+    mime            TEXT NOT NULL,
+    bytes           BYTEA NOT NULL,
+    width           INT,
+    height          INT,
+    duration_ms     INT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_media_conv ON app_chat_media (conversation_id, id);
+CREATE TABLE IF NOT EXISTS app_user_records (
+    id         BIGSERIAL PRIMARY KEY,
+    user_id    BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,
+    ref        TEXT NOT NULL,
+    payload    JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, kind, ref)
+);
+CREATE INDEX IF NOT EXISTS idx_user_records_recent
+    ON app_user_records (user_id, kind, updated_at DESC);
+"""
+
 def _ensure_auth(conn) -> None:
     global _AUTH_READY
     if _AUTH_READY:
         return
     with conn.cursor() as cur:
         cur.execute(_AUTH_DDL)
+        cur.execute(_SOCIAL_DDL)
     _AUTH_READY = True
 
 
@@ -590,6 +656,9 @@ def _user_row(r: dict) -> dict:
         "id": int(r["id"]),
         "username": r["username"],
         "nickname": r.get("nickname") or r["username"],
+        "bio": r.get("bio") or "",
+        "city": r.get("city") or "",
+        "avatar_at": r.get("avatar_updated_at").isoformat() if r.get("avatar_updated_at") else None,
         "created_at": r.get("created_at").isoformat() if r.get("created_at") else None,
         "last_login": r.get("last_login").isoformat() if r.get("last_login") else None,
     }
@@ -679,6 +748,7 @@ def user_by_token(token: str) -> dict | None:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
                     SELECT u.id, u.username, u.phone, u.email, u.nickname,
+                           u.bio, u.city, u.avatar_updated_at,
                            u.created_at, u.last_login,
                            (u.password_hash IS NOT NULL) AS has_password,
                            COALESCE(u.role, 'user') AS role
@@ -696,6 +766,9 @@ def user_by_token(token: str) -> dict | None:
                     "phone": d.get("phone") or "",
                     "email": d.get("email") or "",
                     "nickname": d.get("nickname") or "",
+                    "bio": d.get("bio") or "",
+                    "city": d.get("city") or "",
+                    "avatar_at": d["avatar_updated_at"].isoformat() if d.get("avatar_updated_at") else None,
                     "created_at": d["created_at"].isoformat() if d.get("created_at") else None,
                     "last_login": d["last_login"].isoformat() if d.get("last_login") else None,
                     "has_password": bool(d.get("has_password")),
@@ -750,6 +823,35 @@ def _phone_user_row(r: dict) -> dict:
         "created_at": r.get("created_at").isoformat() if r.get("created_at") else None,
         "last_login": r.get("last_login").isoformat() if r.get("last_login") else None,
     }
+
+
+def find_users_by_phones(phones: list[str]) -> list[dict]:
+    """建群用：一次查完所有手机号，少 N 次 Neon 往返。"""
+    wanted = [str(p or "").strip() for p in (phones or []) if str(p or "").strip()]
+    wanted = [p for p in wanted if len(p) == 11]
+    if not wanted or not enabled():
+        return []
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, phone, nickname, avatar_updated_at
+                      FROM app_users WHERE phone = ANY(%s)
+                """, (wanted,))
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    out.append({
+                        "id": int(d["id"]),
+                        "phone": d.get("phone") or "",
+                        "nickname": d.get("nickname") or ("用户" + str(d.get("phone") or "")[-4:]),
+                        "avatar_at": d["avatar_updated_at"].isoformat() if d.get("avatar_updated_at") else None,
+                    })
+                return out
+    finally:
+        conn.close()
 
 
 def find_user_by_phone(phone: str) -> dict | None:
@@ -918,13 +1020,53 @@ def consume_sms_code(phone: str, code_hash: str) -> str:
         conn.close()
 
 
-# ---------------- 一对一聊天 ----------------
+# =====================================================================
+# V14 社交层：资料 / 头像 / 群聊 / 消息类型 / 聊天媒体 / 浏览收藏记录
+# ---------------------------------------------------------------------
+# 三条不变：只存必要字段；不存 IP / 设备号；手机号只作找人凭据。
+# 一条新规矩：**"是不是这个会话的人"一律走 app_chat_members**，
+# 不再看 user_a/user_b —— 那两个字段只对一对一有意义，
+# 群聊里 user_b 是 NULL，继续拿它判权会把群消息全部 403。
+# =====================================================================
 def _pair(a: int, b: int) -> tuple[int, int]:
     a, b = int(a), int(b)
     return (a, b) if a < b else (b, a)
 
 
+def _iso(v):
+    return v.isoformat() if v is not None else None
+
+
+_PREVIEW = {"image": "[图片]", "voice": "[语音]", "listing": "[房源]",
+            "link": "[链接]", "system": "", "recalled": "撤回了一条消息"}
+
+
+def _preview(kind: str, text: str) -> str:
+    kind = kind or "text"
+    if kind in _PREVIEW:
+        return _PREVIEW[kind] or (text or "")[:80]
+    return (text or "")[:80]
+
+
+def _msg_dict(r: dict) -> dict:
+    d = dict(r)
+    d["id"] = int(d["id"])
+    d["conversation_id"] = int(d["conversation_id"])
+    d["from_user"] = int(d["from_user"]) if d.get("from_user") is not None else None
+    d["kind"] = d.get("kind") or "text"
+    d["media_id"] = int(d["media_id"]) if d.get("media_id") is not None else None
+    if isinstance(d.get("payload"), str):
+        try:
+            d["payload"] = json.loads(d["payload"])
+        except Exception:  # noqa: BLE001
+            d["payload"] = None
+    d["created_at"] = _iso(d.get("created_at"))
+    d["read_at"] = _iso(d.get("read_at"))
+    return d
+
+
 def open_conversation(me: int, peer: int) -> dict | None:
+    """一对一：不存在就建，存在就复用。一条 SQL 同时保证两条成员记录。"""
     a, b = _pair(me, peer)
     conn = _connect()
     try:
@@ -932,62 +1074,196 @@ def open_conversation(me: int, peer: int) -> dict | None:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    INSERT INTO app_conversations (user_a, user_b) VALUES (%s, %s)
-                    ON CONFLICT (user_a, user_b) DO NOTHING
-                """, (a, b))
-                cur.execute("""
-                    SELECT id, user_a, user_b, created_at, last_at
-                      FROM app_conversations WHERE user_a = %s AND user_b = %s
-                """, (a, b))
+                    WITH conv AS (
+                        INSERT INTO app_conversations (user_a, user_b, kind)
+                        VALUES (%(a)s, %(b)s, 'direct')
+                        ON CONFLICT (user_a, user_b) WHERE kind = 'direct'
+                        DO UPDATE SET last_at = app_conversations.last_at
+                        RETURNING id
+                    ), mem AS (
+                        INSERT INTO app_chat_members (conversation_id, user_id, role)
+                        SELECT conv.id, v.uid, v.role
+                          FROM conv, (VALUES (%(a)s::bigint, 'owner'),
+                                             (%(b)s::bigint, 'member')) AS v(uid, role)
+                        ON CONFLICT (conversation_id, user_id) DO NOTHING
+                        RETURNING conversation_id
+                    )
+                    SELECT id FROM conv
+                """, {"a": a, "b": b})
                 row = cur.fetchone()
                 if not row:
                     return None
-                d = dict(row)
-                d["peer_id"] = int(b if int(d["user_a"]) == int(me) else d["user_a"])
-                d["id"] = int(d["id"])
-                for k in ("created_at", "last_at"):
-                    if d.get(k) is not None:
-                        d[k] = d[k].isoformat()
-                return d
+                conv_id = int(row["id"])
+                cur.execute("""
+                    SELECT id, nickname, phone, avatar_updated_at
+                      FROM app_users WHERE id = %s
+                """, (int(peer),))
+                p = cur.fetchone() or {}
+                return {
+                    "id": conv_id,
+                    "kind": "direct",
+                    "peer_id": int(peer),
+                    "peer_nickname": p.get("nickname") or "",
+                    "peer_phone_masked": _mask_phone(p.get("phone") or ""),
+                    "peer_avatar_at": _iso(p.get("avatar_updated_at")),
+                }
     finally:
         conn.close()
 
 
-def list_conversations(user_id: int) -> list[dict]:
+def create_group(creator: int, title: str, member_ids: list[int]) -> dict | None:
+    """建群：一次写会话 + 全部成员，再补一条系统消息。"""
+    ids = []
+    for x in [int(creator)] + [int(i) for i in (member_ids or [])]:
+        if x not in ids:
+            ids.append(x)
+    if len(ids) < 2:
+        return None
     conn = _connect()
     try:
         with conn:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    SELECT c.id, c.last_at,
-                           p.id AS peer_id, p.nickname AS peer_nickname, p.phone AS peer_phone,
-                           m.text AS last_text, m.created_at AS last_message_at,
+                    WITH c AS (
+                        INSERT INTO app_conversations (user_a, kind, title)
+                        VALUES (%s, 'group', %s)
+                        RETURNING id, title, kind, last_at, created_at
+                    ), m AS (
+                        INSERT INTO app_chat_members (conversation_id, user_id, role)
+                        SELECT c.id, u, CASE WHEN u = %s THEN 'owner' ELSE 'member' END
+                          FROM c, unnest(%s::bigint[]) AS u
+                        ON CONFLICT DO NOTHING
+                        RETURNING conversation_id
+                    )
+                    SELECT id, title, kind, last_at, created_at FROM c
+                """, (int(creator), title[:40], int(creator), ids))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                conv_id = int(row["id"])
+                cur.execute("""
+                    INSERT INTO app_chat_messages (conversation_id, from_user, text, kind)
+                    VALUES (%s, %s, '创建了群聊', 'system')
+                """, (conv_id, int(creator)))
+                cur.execute("""
+                    UPDATE app_conversations SET last_at = now() WHERE id = %s
+                """, (conv_id,))
+                return {"id": conv_id, "kind": "group", "title": row["title"],
+                        "member_ids": ids, "created_at": _iso(row["created_at"])}
+    finally:
+        conn.close()
+
+
+def list_conversations(user_id: int, limit: int = 30, offset: int = 0) -> dict:
+    """会话列表：分页返回，按最后一条消息时间倒序。
+
+    返回 {"items": [...], "has_more": bool}；has_more 用"多取一条"判断，
+    不做 count(*)，少一次往返。
+    """
+    limit = max(1, min(int(limit or 30), 60))
+    offset = max(0, int(offset or 0))
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT c.id, c.kind, c.title, c.last_at,
+                           p.id AS peer_id, p.nickname AS peer_nickname,
+                           p.phone AS peer_phone, p.avatar_updated_at AS peer_avatar_at,
+                           m.kind AS last_kind, m.text AS last_text,
+                           m.created_at AS last_message_at,
                            (SELECT count(*)::int FROM app_chat_messages x
                              WHERE x.conversation_id = c.id
-                               AND x.from_user <> %s AND x.read_at IS NULL) AS unread
-                      FROM app_conversations c
-                      JOIN app_users p ON p.id = CASE WHEN c.user_a = %s THEN c.user_b ELSE c.user_a END
+                               AND x.from_user <> %(me)s AND x.read_at IS NULL) AS unread,
+                           (SELECT json_agg(json_build_object(
+                                      'id', mm.user_id,
+                                      'nickname', mu.nickname,
+                                      'role', mm.role) ORDER BY mm.joined_at)
+                              FROM app_chat_members mm
+                              JOIN app_users mu ON mu.id = mm.user_id
+                             WHERE mm.conversation_id = c.id) AS members
+                      FROM app_chat_members me
+                      JOIN app_conversations c ON c.id = me.conversation_id
+                      LEFT JOIN app_chat_members pm
+                             ON pm.conversation_id = c.id
+                            AND c.kind = 'direct' AND pm.user_id <> %(me)s
+                      LEFT JOIN app_users p ON p.id = pm.user_id
                       LEFT JOIN LATERAL (
-                           SELECT text, created_at FROM app_chat_messages z
-                            WHERE z.conversation_id = c.id ORDER BY z.id DESC LIMIT 1
+                           SELECT kind, text, created_at FROM app_chat_messages z
+                            WHERE z.conversation_id = c.id
+                            ORDER BY z.id DESC LIMIT 1
                       ) m ON true
-                     WHERE c.user_a = %s OR c.user_b = %s
+                     WHERE me.user_id = %(me)s
                      ORDER BY COALESCE(m.created_at, c.last_at) DESC
-                """, (int(user_id), int(user_id), int(user_id), int(user_id)))
+                     LIMIT %(lim)s OFFSET %(off)s
+                """, {"me": int(user_id), "lim": limit + 1, "off": offset})
+                rows = cur.fetchall()
+                has_more = len(rows) > limit
                 out = []
-                for r in cur.fetchall():
+                for r in rows[:limit]:
                     d = dict(r)
                     d["id"] = int(d["id"])
-                    d["peer_id"] = int(d["peer_id"])
-                    d["unread"] = int(d.get("unread") or 0)
+                    d["kind"] = d.get("kind") or "direct"
+                    d["peer_id"] = int(d["peer_id"]) if d.get("peer_id") is not None else None
                     d["peer_phone_masked"] = _mask_phone(d.get("peer_phone") or "")
                     d.pop("peer_phone", None)
-                    for k in ("last_at", "last_message_at"):
-                        if d.get(k) is not None:
-                            d[k] = d[k].isoformat()
+                    d["unread"] = int(d.get("unread") or 0)
+                    if d.get("peer_nickname"):
+                        d["display_name"] = d["peer_nickname"]
+                    else:
+                        d["display_name"] = d.get("title") or "群聊"
+                    d["last_text"] = _preview(d.get("last_kind"), d.get("last_text") or "")
+                    for k in ("last_at", "last_message_at", "peer_avatar_at"):
+                        d[k] = _iso(d.get(k))
                     out.append(d)
-                return out
+                return {"items": out, "has_more": has_more, "limit": limit, "offset": offset}
+    finally:
+        conn.close()
+
+
+def chat_reads(conversation_id: int, user_id: int) -> dict | None:
+    """已读位置：每个成员的 last_read_id。不是成员返回 None。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT 1 FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(user_id)))
+                if not cur.fetchone():
+                    return None
+                cur.execute("""
+                    SELECT user_id, last_read_id FROM app_chat_members
+                     WHERE conversation_id = %s
+                """, (int(conversation_id),))
+                return {"members": [
+                    {"id": int(r["user_id"]), "last_read_id": int(r["last_read_id"] or 0)}
+                    for r in cur.fetchall()
+                ]}
+    finally:
+        conn.close()
+
+
+def set_group_notice(conversation_id: int, user_id: int, notice: str) -> bool:
+    """群公告：只有群主能改。空串表示清空。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    UPDATE app_conversations c SET notice = %s
+                     WHERE c.id = %s AND c.kind = 'group'
+                       AND EXISTS (SELECT 1 FROM app_chat_members mm
+                                    WHERE mm.conversation_id = c.id
+                                      AND mm.user_id = %s AND mm.role = 'owner')
+                    RETURNING c.id
+                """, ((notice or "")[:200], int(conversation_id), int(user_id)))
+                return bool(cur.fetchone())
     finally:
         conn.close()
 
@@ -998,34 +1274,45 @@ def _mask_phone(p: str) -> str:
 
 
 def list_chat_messages(conversation_id: int, user_id: int, after_id: int = 0,
-                       limit: int = 50) -> list[dict] | None:
-    """先验证会话成员身份；不是成员返回 None（接口层给 403）。"""
+                       before_id: int = 0, limit: int = 50) -> list[dict] | None:
+    """历史消息：after_id 增量轮询；before_id 往上翻。不是成员返回 None。"""
+    limit = max(1, min(int(limit or 50), 100))
     conn = _connect()
     try:
         with conn:
             _ensure_auth(conn)
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT user_a, user_b FROM app_conversations WHERE id = %s",
-                            (int(conversation_id),))
-                row = cur.fetchone()
-                if not row:
-                    return None
-                if int(user_id) not in (int(row["user_a"]), int(row["user_b"])):
-                    return None
                 cur.execute("""
-                    SELECT id, conversation_id, from_user, text, created_at, read_at
-                      FROM app_chat_messages
-                     WHERE conversation_id = %s AND id > %s
-                     ORDER BY id ASC LIMIT %s
-                """, (int(conversation_id), int(after_id or 0), max(1, min(int(limit or 50), 200))))
+                    SELECT 1 FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(user_id)))
+                if not cur.fetchone():
+                    return None
+                base = """
+                    SELECT m.id, m.conversation_id, m.from_user, m.text, m.kind,
+                           m.payload, m.media_id, m.created_at, m.read_at,
+                           u.nickname AS from_nickname,
+                           u.avatar_updated_at AS from_avatar_at
+                      FROM app_chat_messages m
+                      LEFT JOIN app_users u ON u.id = m.from_user
+                     WHERE m.conversation_id = %s
+                """
+                params = [int(conversation_id)]
+                if before_id:
+                    sql = base + " AND m.id < %s ORDER BY m.id DESC LIMIT %s"
+                    params += [int(before_id), limit]
+                    cur.execute(sql, params)
+                    rows = list(reversed(cur.fetchall()))
+                else:
+                    sql = base + " AND m.id > %s ORDER BY m.id ASC LIMIT %s"
+                    params += [int(after_id or 0), limit]
+                    cur.execute(sql, params)
+                    rows = cur.fetchall()
                 out = []
-                for r in cur.fetchall():
-                    d = dict(r)
-                    d["id"] = int(d["id"])
-                    d["conversation_id"] = int(d["conversation_id"])
-                    d["from_user"] = int(d["from_user"]) if d.get("from_user") is not None else None
-                    d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
-                    d["read_at"] = d["read_at"].isoformat() if d.get("read_at") else None
+                for r in rows:
+                    d = _msg_dict(r)
+                    d["from_nickname"] = d.get("from_nickname") or "用户"
+                    d["from_avatar_at"] = _iso(d.get("from_avatar_at"))
                     out.append(d)
                 return out
     finally:
@@ -1033,29 +1320,7 @@ def list_chat_messages(conversation_id: int, user_id: int, after_id: int = 0,
 
 
 def add_chat_message(conversation_id: int, from_user: int, text: str) -> dict | None:
-    conn = _connect()
-    try:
-        with conn:
-            _ensure_auth(conn)
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("""
-                    INSERT INTO app_chat_messages (conversation_id, from_user, text)
-                    VALUES (%s, %s, %s)
-                    RETURNING id, conversation_id, from_user, text, created_at
-                """, (int(conversation_id), int(from_user), text))
-                row = cur.fetchone()
-                cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
-                            (int(conversation_id),))
-                if not row:
-                    return None
-                d = dict(row)
-                d["id"] = int(d["id"])
-                d["conversation_id"] = int(d["conversation_id"])
-                d["from_user"] = int(d["from_user"])
-                d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
-                return d
-    finally:
-        conn.close()
+    return send_chat_message(conversation_id, from_user, text)
 
 
 def mark_chat_read(conversation_id: int, user_id: int) -> None:
@@ -1065,20 +1330,30 @@ def mark_chat_read(conversation_id: int, user_id: int) -> None:
             _ensure_auth(conn)
             with conn.cursor() as cur:
                 cur.execute("""
-                    UPDATE app_chat_messages SET read_at = now()
-                     WHERE conversation_id = %s AND from_user <> %s AND read_at IS NULL
-                """, (int(conversation_id), int(user_id)))
+                    WITH ok AS (
+                        SELECT 1 FROM app_chat_members
+                         WHERE conversation_id = %(c)s AND user_id = %(u)s
+                    ), mx AS (
+                        SELECT max(id) AS mid FROM app_chat_messages
+                         WHERE conversation_id = %(c)s
+                    ), upd AS (
+                        UPDATE app_chat_messages SET read_at = now()
+                         WHERE conversation_id = %(c)s
+                           AND from_user <> %(u)s AND read_at IS NULL
+                           AND EXISTS (SELECT 1 FROM ok)
+                    )
+                    UPDATE app_chat_members
+                       SET last_read_id = GREATEST(last_read_id, COALESCE((SELECT mid FROM mx), 0))
+                     WHERE conversation_id = %(c)s AND user_id = %(u)s
+                """, {"c": int(conversation_id), "u": int(user_id)})
     finally:
         conn.close()
 
 
-# ---------------- 系统通知 ----------------
-def send_chat_message(conversation_id: int, from_user: int, text: str) -> dict | None:
-    """一条 SQL 完成"校验成员 + 插消息 + 更新会话时间"。
-
-    以前发一条消息要三次 Neon 往返（查成员、插消息、更新会话），
-    在中国访问一次 1~3 秒，用户会以为卡住了。
-    """
+def send_chat_message(conversation_id: int, from_user: int, text: str,
+                      kind: str = "text", payload: dict | None = None,
+                      media_id: int | None = None) -> dict | None:
+    """一条 SQL 完成"校验成员 + 插消息 + 更新会话时间"。"""
     conn = _connect()
     try:
         with conn:
@@ -1086,32 +1361,536 @@ def send_chat_message(conversation_id: int, from_user: int, text: str) -> dict |
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
                     WITH ok AS (
-                        SELECT c.id FROM app_conversations c
-                         WHERE c.id = %s AND %s IN (c.user_a, c.user_b)
+                        SELECT 1 FROM app_chat_members
+                         WHERE conversation_id = %(c)s AND user_id = %(u)s
                     ), ins AS (
-                        INSERT INTO app_chat_messages (conversation_id, from_user, text)
-                        SELECT id, %s, %s FROM ok
-                        RETURNING id, conversation_id, from_user, text, created_at
+                        INSERT INTO app_chat_messages
+                            (conversation_id, from_user, text, kind, payload, media_id)
+                        SELECT %(c)s, %(u)s, %(t)s, %(k)s, %(p)s::jsonb, %(m)s
+                         WHERE EXISTS (SELECT 1 FROM ok)
+                        RETURNING id, conversation_id, from_user, text, kind, payload,
+                                  media_id, created_at
                     ), upd AS (
                         UPDATE app_conversations SET last_at = now()
                          WHERE id IN (SELECT conversation_id FROM ins)
                         RETURNING id
                     )
-                    SELECT id, conversation_id, from_user, text, created_at FROM ins
-                """, (int(conversation_id), int(from_user), int(from_user), text))
+                    SELECT * FROM ins
+                """, {"c": int(conversation_id), "u": int(from_user),
+                      "t": text or "", "k": kind or "text",
+                      "p": json.dumps(payload, ensure_ascii=False) if payload else None,
+                      "m": int(media_id) if media_id else None})
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return _msg_dict(row)
+    finally:
+        conn.close()
+
+
+# ---------- 群管理（V14.1）：改名 / 拉人 / 移除 / 退群 ----------
+def _nick_of(cur, user_id: int) -> str:
+    cur.execute("SELECT nickname FROM app_users WHERE id = %s", (int(user_id),))
+    row = cur.fetchone()
+    return (row or {}).get("nickname") or "成员"
+
+
+def group_info(conversation_id: int, user_id: int) -> dict | None:
+    """群资料 + 成员；不是成员返回 None。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT c.id, c.kind, c.title, c.notice, c.last_at, c.created_at,
+                           (SELECT mm.role FROM app_chat_members mm
+                             WHERE mm.conversation_id = c.id AND mm.user_id = %s) AS my_role
+                      FROM app_conversations c
+                     WHERE c.id = %s
+                """, (int(user_id), int(conversation_id)))
+                conv = cur.fetchone()
+                if not conv or not conv.get("my_role"):
+                    return None
+                cur.execute("""
+                    SELECT u.id, u.nickname, u.avatar_updated_at, mm.role, mm.joined_at
+                      FROM app_chat_members mm
+                      JOIN app_users u ON u.id = mm.user_id
+                     WHERE mm.conversation_id = %s
+                     ORDER BY mm.joined_at ASC, u.id ASC
+                """, (int(conversation_id),))
+                members = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    members.append({
+                        "id": int(d["id"]),
+                        "nickname": d.get("nickname") or "成员",
+                        "avatar_at": _iso(d.get("avatar_updated_at")),
+                        "role": d.get("role") or "member",
+                        "joined_at": _iso(d.get("joined_at")),
+                    })
+                return {
+                    "id": int(conv["id"]),
+                    "kind": conv.get("kind") or "direct",
+                    "title": conv.get("title") or "",
+                    "notice": conv.get("notice") or "",
+                    "last_at": _iso(conv.get("last_at")),
+                    "created_at": _iso(conv.get("created_at")),
+                    "my_role": conv["my_role"],
+                    "can_manage": conv["my_role"] == "owner",
+                    "members": members,
+                }
+    finally:
+        conn.close()
+
+
+def rename_group(conversation_id: int, user_id: int, title: str) -> bool:
+    """只有群主能改名。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    UPDATE app_conversations c SET title = %s
+                     WHERE c.id = %s AND c.kind = 'group'
+                       AND EXISTS (SELECT 1 FROM app_chat_members mm
+                                    WHERE mm.conversation_id = c.id
+                                      AND mm.user_id = %s AND mm.role = 'owner')
+                    RETURNING c.id
+                """, (title[:40], int(conversation_id), int(user_id)))
+                if not cur.fetchone():
+                    return False
+                cur.execute("""
+                    INSERT INTO app_chat_messages (conversation_id, from_user, text, kind)
+                    VALUES (%s, %s, %s, 'system')
+                """, (int(conversation_id), int(user_id), "把群名改成「" + title[:40] + "」"))
+                cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
+                            (int(conversation_id),))
+                return True
+    finally:
+        conn.close()
+
+
+def add_group_members(conversation_id: int, user_id: int, member_ids: list[int]) -> list[dict] | None:
+    """任何群成员都能拉人；已经是成员的自动跳过。返回新加入的人。"""
+    ids = [int(x) for x in (member_ids or [])]
+    if not ids:
+        return []
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT 1 FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(user_id)))
+                if not cur.fetchone():
+                    return None
+                cur.execute("""
+                    WITH ins AS (
+                        INSERT INTO app_chat_members (conversation_id, user_id, role)
+                        SELECT %s, u, 'member'
+                          FROM unnest(%s::bigint[]) AS u
+                         WHERE EXISTS (SELECT 1 FROM app_users au WHERE au.id = u)
+                        ON CONFLICT DO NOTHING
+                        RETURNING user_id
+                    )
+                    SELECT ins.user_id, au.nickname
+                      FROM ins JOIN app_users au ON au.id = ins.user_id
+                """, (int(conversation_id), ids))
+                added = [dict(r) for r in cur.fetchall()]
+                if added:
+                    names = "、".join([(a.get("nickname") or "成员") for a in added][:6])
+                    cur.execute("""
+                        INSERT INTO app_chat_messages (conversation_id, from_user, text, kind)
+                        VALUES (%s, %s, %s, 'system')
+                    """, (int(conversation_id), int(user_id), "邀请 " + names + " 加入群聊"))
+                    cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
+                                (int(conversation_id),))
+                return [{"id": int(a["user_id"]), "nickname": a.get("nickname") or "成员"} for a in added]
+    finally:
+        conn.close()
+
+
+def remove_group_member(conversation_id: int, operator: int, target: int) -> dict | None:
+    """群主可以移除别人；任何人可以移除自己（=退群）。
+
+    返回 {removed, left, reason}；不是成员或没权限返回 None。
+    最后一个人退群时，会话连同消息一起删掉。
+    """
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT role FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(operator)))
+                op = cur.fetchone()
+                if not op:
+                    return None
+                self_leave = int(operator) == int(target)
+                if not self_leave and op.get("role") != "owner":
+                    return None
+                cur.execute("""
+                    SELECT role FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(target)))
+                tgt = cur.fetchone()
+                if not tgt:
+                    return {"removed": False, "reason": "not_member"}
+                name = _nick_of(cur, int(target))
+                cur.execute("""
+                    DELETE FROM app_chat_members
+                     WHERE conversation_id = %s AND user_id = %s
+                """, (int(conversation_id), int(target)))
+                cur.execute("""
+                    SELECT count(*)::int AS n FROM app_chat_members WHERE conversation_id = %s
+                """, (int(conversation_id),))
+                left_n = int(cur.fetchone()["n"])
+                if left_n == 0:
+                    cur.execute("DELETE FROM app_conversations WHERE id = %s",
+                                (int(conversation_id),))
+                    return {"removed": True, "left": True, "empty": True}
+                # 群主走了：把最早的成员提成群主，别让群变成没人能管
+                if tgt.get("role") == "owner":
+                    cur.execute("""
+                        SELECT user_id FROM app_chat_members
+                         WHERE conversation_id = %s
+                         ORDER BY joined_at ASC, user_id ASC LIMIT 1
+                    """, (int(conversation_id),))
+                    nxt = cur.fetchone()
+                    if nxt:
+                        cur.execute("""
+                            UPDATE app_chat_members SET role = 'owner'
+                             WHERE conversation_id = %s AND user_id = %s
+                        """, (int(conversation_id), int(nxt["user_id"])))
+                text = (name + " 退出了群聊") if self_leave else (name + " 被移出群聊")
+                cur.execute("""
+                    INSERT INTO app_chat_messages (conversation_id, from_user, text, kind)
+                    VALUES (%s, %s, %s, 'system')
+                """, (int(conversation_id), int(operator), text))
+                cur.execute("UPDATE app_conversations SET last_at = now() WHERE id = %s",
+                            (int(conversation_id),))
+                return {"removed": True, "left": self_leave}
+    finally:
+        conn.close()
+
+
+def recall_message(message_id: int, user_id: int, window_seconds: int = 120) -> str:
+    """撤回自己的消息（两分钟内）。返回 ok / denied / gone。
+
+    撤回时把消息和它带的图片/语音一起删掉——这也是媒体唯一的回收路径。
+    """
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT m.id, m.from_user, m.media_id, m.created_at,
+                           (extract(epoch from (now() - m.created_at)))::int AS age
+                      FROM app_chat_messages m
+                     WHERE m.id = %s
+                """, (int(message_id),))
+                row = cur.fetchone()
+                if not row:
+                    return "gone"
+                if row.get("from_user") is None or int(row["from_user"]) != int(user_id):
+                    return "denied"
+                if int(row.get("age") or 0) > int(window_seconds):
+                    return "denied"
+                # 软撤回：留一行占位，对方轮询时能看到"撤回了一条消息"，
+                # 而不是消息凭空消失（那会让人以为是丢消息）。
+                cur.execute("""
+                    UPDATE app_chat_messages
+                       SET kind = 'recalled', text = '', payload = NULL, media_id = NULL
+                     WHERE id = %s
+                """, (int(message_id),))
+                if row.get("media_id"):
+                    cur.execute("DELETE FROM app_chat_media WHERE id = %s",
+                                (int(row["media_id"]),))
+                return "ok"
+    finally:
+        conn.close()
+
+
+# ---------------- 聊天媒体（图片 / 语音） ----------------
+def add_chat_media(conversation_id: int, user_id: int, kind: str, mime: str,
+                   blob: bytes, width: int | None = None, height: int | None = None,
+                   duration_ms: int | None = None) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_chat_media
+                        (conversation_id, uploader_id, kind, mime, bytes, width, height, duration_ms)
+                    SELECT %(c)s, %(u)s, %(k)s, %(mime)s, %(b)s, %(w)s, %(h)s, %(d)s
+                     WHERE EXISTS (
+                        SELECT 1 FROM app_chat_members
+                         WHERE conversation_id = %(c)s AND user_id = %(u)s
+                     )
+                    RETURNING id, kind, mime, width, height, duration_ms
+                """, {"c": int(conversation_id), "u": int(user_id), "k": kind,
+                      "mime": mime, "b": blob, "w": width, "h": height, "d": duration_ms})
                 row = cur.fetchone()
                 if not row:
                     return None
                 d = dict(row)
                 d["id"] = int(d["id"])
-                d["conversation_id"] = int(d["conversation_id"])
-                d["from_user"] = int(d["from_user"])
-                d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
                 return d
     finally:
         conn.close()
 
 
+def cleanup_orphan_media(days: int = 7, do_delete: bool = False) -> int:
+    """清理没有任何消息引用的聊天媒体（撤回后遗留的、上传到一半的）。
+
+    默认只数不删；`do_delete=True` 才真删。供 `cleanup_media.py` 定时调用。
+    """
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                if do_delete:
+                    cur.execute("""
+                        DELETE FROM app_chat_media md
+                         WHERE md.created_at < now() - make_interval(days => %s)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM app_chat_messages m WHERE m.media_id = md.id
+                           )
+                        RETURNING md.id
+                    """, (int(days),))
+                    return len(cur.fetchall())
+                cur.execute("""
+                    SELECT count(*)::int FROM app_chat_media md
+                     WHERE md.created_at < now() - make_interval(days => %s)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM app_chat_messages m WHERE m.media_id = md.id
+                       )
+                """, (int(days),))
+                row = cur.fetchone()
+                return int(row[0] if row else 0)
+    finally:
+        conn.close()
+
+
+def get_chat_media(media_id: int, user_id: int) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT md.id, md.mime, md.bytes, md.kind, md.duration_ms
+                      FROM app_chat_media md
+                     WHERE md.id = %s
+                       AND EXISTS (
+                           SELECT 1 FROM app_chat_members mm
+                            WHERE mm.conversation_id = md.conversation_id
+                              AND mm.user_id = %s
+                       )
+                """, (int(media_id), int(user_id)))
+                row = cur.fetchone()
+                return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+# ---------------- 个人资料 / 头像 ----------------
+def public_profile(user_id: int, viewer_id: int = 0) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT u.id, u.nickname, u.bio, u.city, u.phone,
+                           u.created_at, u.avatar_updated_at, u.last_login,
+                           (SELECT count(*)::int FROM app_user_records r
+                             WHERE r.user_id = u.id AND r.kind = 'fav') AS fav_count
+                      FROM app_users u WHERE u.id = %s
+                """, (int(user_id),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                d["id"] = int(d["id"])
+                d["phone_masked"] = _mask_phone(d.pop("phone", "") or "")
+                d["nickname"] = d.get("nickname") or "用户"
+                d["bio"] = d.get("bio") or ""
+                d["city"] = d.get("city") or ""
+                d["avatar_at"] = _iso(d.get("avatar_updated_at"))
+                d["created_at"] = _iso(d.get("created_at"))
+                d["last_login"] = _iso(d.get("last_login"))
+                d["is_self"] = int(user_id) == int(viewer_id or 0)
+                return d
+    finally:
+        conn.close()
+
+
+def update_profile(user_id: int, nickname: str | None = None,
+                   bio: str | None = None, city: str | None = None) -> dict | None:
+    sets, params = [], []
+    if nickname is not None:
+        sets.append("nickname = %s"); params.append(nickname)
+    if bio is not None:
+        sets.append("bio = %s"); params.append(bio)
+    if city is not None:
+        sets.append("city = %s"); params.append(city)
+    if not sets:
+        return public_profile(user_id, user_id)
+    params.append(int(user_id))
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("UPDATE app_users SET " + ", ".join(sets) + " WHERE id = %s",
+                            params)
+        return public_profile(user_id, user_id)
+    finally:
+        conn.close()
+
+
+def set_avatar(user_id: int, mime: str, blob: bytes) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO app_user_avatars (user_id, mime, bytes)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT (user_id) DO UPDATE
+                       SET mime = EXCLUDED.mime, bytes = EXCLUDED.bytes, updated_at = now()
+                """, (int(user_id), mime, blob))
+                cur.execute("UPDATE app_users SET avatar_updated_at = now() WHERE id = %s",
+                            (int(user_id),))
+        return public_profile(user_id, user_id)
+    finally:
+        conn.close()
+
+
+def avatar_blob(user_id: int) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT mime, bytes, updated_at FROM app_user_avatars WHERE user_id = %s",
+                            (int(user_id),))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                d["updated_at"] = _iso(d.get("updated_at"))
+                return d
+    finally:
+        conn.close()
+
+
+# ---------------- 浏览 / 收藏 / 推演记录 ----------------
+def record_upsert(user_id: int, kind: str, ref: str, payload: dict | None = None) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    INSERT INTO app_user_records (user_id, kind, ref, payload)
+                    VALUES (%s, %s, %s, %s::jsonb)
+                    ON CONFLICT (user_id, kind, ref)
+                    DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()
+                    RETURNING id, kind, ref, created_at, updated_at
+                """, (int(user_id), kind, ref,
+                      json.dumps(payload, ensure_ascii=False) if payload else None))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                d = dict(row)
+                d["id"] = int(d["id"])
+                d["created_at"] = _iso(d.get("created_at"))
+                d["updated_at"] = _iso(d.get("updated_at"))
+                return d
+    finally:
+        conn.close()
+
+
+def records_summary(user_id: int) -> dict:
+    """一次往返拿到三个角标的数量。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT kind, count(*)::int AS n
+                      FROM app_user_records WHERE user_id = %s
+                     GROUP BY kind
+                """, (int(user_id),))
+                out = {"view": 0, "fav": 0, "sim": 0}
+                for r in cur.fetchall():
+                    k = r["kind"]
+                    if k in out:
+                        out[k] = int(r["n"] or 0)
+                return out
+    finally:
+        conn.close()
+
+
+def list_user_records(user_id: int, kind: str = "", limit: int = 50,
+                      offset: int = 0) -> list[dict]:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT id, kind, ref, payload, created_at, updated_at
+                      FROM app_user_records
+                     WHERE user_id = %s AND (%s = '' OR kind = %s)
+                     ORDER BY updated_at DESC
+                     LIMIT %s OFFSET %s
+                """, (int(user_id), kind, kind,
+                      max(1, min(int(limit or 50), 200)), max(0, int(offset or 0))))
+                out = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    d["id"] = int(d["id"])
+                    if isinstance(d.get("payload"), str):
+                        try:
+                            d["payload"] = json.loads(d["payload"])
+                        except Exception:  # noqa: BLE001
+                            d["payload"] = None
+                    d["created_at"] = _iso(d.get("created_at"))
+                    d["updated_at"] = _iso(d.get("updated_at"))
+                    out.append(d)
+                return out
+    finally:
+        conn.close()
+
+
+def delete_record(user_id: int, kind: str, ref: str) -> bool:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM app_user_records WHERE user_id = %s AND kind = %s AND ref = %s",
+                            (int(user_id), kind, ref))
+                return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# ---------------- 系统通知 ----------------
 def add_notification(user_id: int, title: str, body: str, kind: str = "system") -> None:
     conn = _connect()
     try:
@@ -1142,8 +1921,8 @@ def list_notifications(user_id: int, after_id: int = 0, limit: int = 50) -> list
                 for r in cur.fetchall():
                     d = dict(r)
                     d["id"] = int(d["id"])
-                    d["created_at"] = d["created_at"].isoformat() if d.get("created_at") else None
-                    d["read_at"] = d["read_at"].isoformat() if d.get("read_at") else None
+                    d["created_at"] = _iso(d.get("created_at"))
+                    d["read_at"] = _iso(d.get("read_at"))
                     out.append(d)
                 return out
     finally:
@@ -1171,18 +1950,19 @@ def unread_total(user_id: int) -> dict:
                 cur.execute("""
                     SELECT
                       (SELECT count(*)::int FROM app_chat_messages m
-                         JOIN app_conversations c ON c.id = m.conversation_id
-                        WHERE (c.user_a = %s OR c.user_b = %s)
+                         JOIN app_chat_members mm ON mm.conversation_id = m.conversation_id
+                        WHERE mm.user_id = %s
                           AND m.from_user <> %s AND m.read_at IS NULL) AS chats,
                       (SELECT count(*)::int FROM app_notifications
                         WHERE user_id = %s AND read_at IS NULL) AS notices
-                """, (int(user_id), int(user_id), int(user_id), int(user_id)))
+                """, (int(user_id), int(user_id), int(user_id)))
                 d = dict(cur.fetchone())
                 return {"chats": int(d.get("chats") or 0),
                         "notices": int(d.get("notices") or 0),
                         "total": int(d.get("chats") or 0) + int(d.get("notices") or 0)}
     finally:
         conn.close()
+
 
 # =====================================================================
 # V12.0 房源检索（筛选下推）+ 详情

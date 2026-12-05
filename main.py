@@ -2456,15 +2456,47 @@ class PasswordBody(BaseModel):
 
 
 class ProfilePatch(BaseModel):
-    nickname: str = Field(min_length=1, max_length=20)
+    nickname: str = Field(default="", max_length=20)
+    bio: str | None = None
+    city: str | None = None
 
 
 class OpenChatBody(BaseModel):
     peer_phone: str = Field(min_length=11, max_length=11)
 
 
+class OpenChatUserBody(BaseModel):
+    user_id: int
+
+
 class ChatSendBody(BaseModel):
-    text: str = Field(min_length=1, max_length=500)
+    # V14：text 不再必填——图片/语音/房源卡片按 kind 走
+    text: str = Field(default="", max_length=500)
+    kind: str = Field(default="text", max_length=12)
+    payload: dict | None = None
+    media_id: int | None = None
+
+
+class AvatarBody(BaseModel):
+    image: str = Field(min_length=32, description="data:image/...;base64,...")
+
+
+class RecordBody(BaseModel):
+    kind: str = Field(min_length=3, max_length=6)
+    ref: str = Field(min_length=1, max_length=80)
+    payload: dict | None = None
+
+
+class GroupBody(BaseModel):
+    title: str = Field(default="", max_length=40)
+    member_phones: list[str] = []
+
+
+class ChatMediaBody(BaseModel):
+    kind: str = Field(min_length=5, max_length=5)   # image | voice
+    data: str = Field(min_length=16)
+    mime: str = Field(default="", max_length=40)
+    duration_ms: int = 0
 
 
 def _bearer(request: Request) -> str:
@@ -2509,6 +2541,9 @@ def _public_user(u: dict) -> dict:
         "id": int(u["id"]),
         "nickname": u.get("nickname") or ("用户" + phone[-4:]),
         "phone_masked": sms.mask_phone(phone),
+        "bio": u.get("bio") or "",
+        "city": u.get("city") or "",
+        "avatar_at": u.get("avatar_at"),
         "created_at": u.get("created_at"),
         "has_password": bool(u.get("has_password")),
         "role": u.get("role") or "user",
@@ -2685,9 +2720,18 @@ def auth_change_password(body: PasswordBody, request: Request):
 def auth_patch_profile(body: ProfilePatch, request: Request):
     user = _require_user(request)
     _need_db()
-    nick = accounts.clean_nickname(body.nickname, user.get("nickname") or "用户")
-    data_layer.update_nickname(user["id"], nick)
-    return {"ok": True, "user": _public_user({**user, "nickname": nick})}
+    nick = None
+    if (body.nickname or "").strip():
+        nick = accounts.clean_nickname(body.nickname, user.get("nickname") or "用户")
+    bio = None
+    if body.bio is not None:
+        bio = body.bio.strip()[:80]
+    city = None
+    if body.city is not None:
+        city = body.city.strip()[:20]
+    data_layer.update_profile(user["id"], nickname=nick, bio=bio, city=city)
+    fresh = data_layer.user_by_token(_bearer(request)) or user
+    return {"ok": True, "user": _public_user(fresh)}
 
 
 @app.delete("/api/auth/account")
@@ -2708,11 +2752,13 @@ def chats_unread(request: Request):
 
 
 @app.get("/api/chats")
-def chats_list(request: Request):
+def chats_list(request: Request, limit: int = 30, offset: int = 0):
     user = _require_user(request)
     if not (data_layer and data_layer.enabled()):
-        return {"ok": True, "chats": [], "fallback": True}
-    return {"ok": True, "chats": data_layer.list_conversations(user["id"])}
+        return {"ok": True, "chats": [], "has_more": False, "fallback": True}
+    page = data_layer.list_conversations(user["id"], limit=limit, offset=offset)
+    return {"ok": True, "chats": page["items"], "has_more": page["has_more"],
+            "limit": page["limit"], "offset": page["offset"]}
 
 
 @app.post("/api/chats/open")
@@ -2736,11 +2782,13 @@ def chats_open(body: OpenChatBody, request: Request):
 
 
 @app.get("/api/chats/{chat_id}/messages")
-def chats_messages(chat_id: int, after_id: int = 0, limit: int = 50, request: Request = None):
+def chats_messages(chat_id: int, after_id: int = 0, before_id: int = 0,
+                   limit: int = 50, request: Request = None):
     user = _require_user(request)
     if not (data_layer and data_layer.enabled()):
         return {"ok": True, "items": [], "fallback": True}
-    items = data_layer.list_chat_messages(chat_id, user["id"], after_id=after_id, limit=limit)
+    items = data_layer.list_chat_messages(chat_id, user["id"], after_id=after_id,
+                                          before_id=before_id, limit=limit)
     if items is None:
         raise HTTPException(status_code=403, detail="你不在这个会话里")
     return {"ok": True, "chat_id": chat_id, "items": items}
@@ -2750,12 +2798,25 @@ def chats_messages(chat_id: int, after_id: int = 0, limit: int = 50, request: Re
 def chats_send(chat_id: int, body: ChatSendBody, request: Request):
     user = _require_user(request)
     _need_db()
-    text = accounts.clean_message(body.text)
-    if not text:
-        raise HTTPException(status_code=400, detail="消息不能是空的")
+    kind = (body.kind or "text").strip() or "text"
+    if kind not in ("text", "image", "voice", "listing", "link"):
+        raise HTTPException(status_code=400, detail="不支持的消息类型")
+    if kind == "text":
+        text = accounts.clean_message(body.text)
+        if not text:
+            raise HTTPException(status_code=400, detail="消息不能是空的")
+    elif kind in ("image", "voice"):
+        if not body.media_id:
+            raise HTTPException(status_code=400, detail="先上传图片/语音，再发消息")
+        text = "[图片]" if kind == "image" else "[语音]"
+    else:
+        text = (body.text or "").strip()[:120]
+        if not body.payload:
+            raise HTTPException(status_code=400, detail="这条消息缺少内容")
     _rate_limit(str(user["id"]))
     # 一条 SQL 完成成员校验 + 写入 + 会话时间更新（少两次 Neon 往返）
-    msg = data_layer.send_chat_message(chat_id, user["id"], text)
+    msg = data_layer.send_chat_message(chat_id, user["id"], text, kind=kind,
+                                       payload=body.payload, media_id=body.media_id)
     if not msg:
         raise HTTPException(status_code=403, detail="你不在这个会话里，或者消息没发出去")
     return {"ok": True, "message": msg}
@@ -2767,6 +2828,290 @@ def chats_read(chat_id: int, request: Request):
     _need_db()
     data_layer.mark_chat_read(chat_id, user["id"])
     return {"ok": True}
+
+
+
+# =====================================================================
+# V14.0 社交层：资料 / 头像 / 群聊 / 媒体消息 / 浏览收藏记录
+# ---------------------------------------------------------------------
+# 设计口径：
+#   · 头像/昵称/简介是"公开资料"，登录用户可见；手机号永远只给脱敏值；
+#   · 聊天图片与语音只有会话成员能取，鉴权走 ?t=<token>（<img> 带不了头）；
+#   · 记录（浏览/收藏/推演）服务端各存一份，换设备也在；本机 localStorage
+#     仍然保留，断网时当缓存用。
+# =====================================================================
+def _user_soft(request: Request, token_q: str = ""):
+    """取当前用户：优先 Bearer，其次 ?t= 查询参数（给 <img>/<audio> 用）。"""
+    if token_q:
+        if data_layer and data_layer.enabled():
+            try:
+                return data_layer.user_by_token(token_q)
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+    return _current_user(request)
+
+
+@app.get("/api/users/{user_id}")
+def api_user_profile(user_id: int, request: Request):
+    _require_user(request)
+    _need_db()
+    p = data_layer.public_profile(user_id, (_current_user(request) or {}).get("id") or 0)
+    if not p:
+        raise HTTPException(status_code=404, detail="这个人不存在")
+    return {"ok": True, "profile": p}
+
+
+@app.get("/api/users/{user_id}/avatar")
+def api_user_avatar(user_id: int):
+    """公开头像：登录用户都看得到，靠 id + 版本号缓存。"""
+    if not (data_layer and data_layer.enabled()):
+        raise HTTPException(status_code=503, detail="数据库没连上")
+    row = data_layer.avatar_blob(user_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="没有头像")
+    data = row.get("bytes")
+    if isinstance(data, memoryview):
+        data = data.tobytes()
+    return Response(content=data, media_type=row.get("mime") or "image/jpeg",
+                    headers={"Cache-Control": "public, max-age=86400",
+                             "Content-Disposition": "inline"})
+
+
+@app.post("/api/me/avatar")
+def api_me_avatar(body: AvatarBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    jpeg, w, h = _decode_photo(body.image, max_side=320)
+    if not jpeg or len(jpeg) > 400 * 1024:
+        raise HTTPException(status_code=413, detail="头像太大了，换一张小点的")
+    p = data_layer.set_avatar(user["id"], "image/jpeg", jpeg)
+    return {"ok": True, "profile": p, "size": [w, h]}
+
+
+@app.get("/api/me/records/summary")
+def api_me_records_summary(request: Request):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "counts": {"view": 0, "fav": 0, "sim": 0}, "fallback": True}
+    return {"ok": True, "counts": data_layer.records_summary(user["id"])}
+
+
+@app.get("/api/me/records")
+def api_me_records(request: Request, kind: str = "", limit: int = 50, offset: int = 0):
+    user = _require_user(request)
+    if not (data_layer and data_layer.enabled()):
+        return {"ok": True, "items": [], "fallback": True}
+    if kind and kind not in ("view", "fav", "sim"):
+        raise HTTPException(status_code=400, detail="kind 只能是 view/fav/sim")
+    return {"ok": True, "items": data_layer.list_user_records(user["id"], kind, limit, offset)}
+
+
+@app.post("/api/me/records")
+def api_me_record_add(body: RecordBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    if body.kind not in ("view", "fav", "sim"):
+        raise HTTPException(status_code=400, detail="kind 只能是 view/fav/sim")
+    row = data_layer.record_upsert(user["id"], body.kind, body.ref, body.payload)
+    if not row:
+        raise HTTPException(status_code=500, detail="没写进去")
+    return {"ok": True, "item": row}
+
+
+@app.delete("/api/me/records")
+def api_me_record_delete(request: Request, kind: str = "", ref: str = ""):
+    user = _require_user(request)
+    _need_db()
+    if not kind or not ref:
+        raise HTTPException(status_code=400, detail="要给 kind 和 ref")
+    return {"ok": True, "deleted": data_layer.delete_record(user["id"], kind, ref)}
+
+
+@app.post("/api/chats/open_user")
+def chats_open_user(body: OpenChatUserBody, request: Request):
+    """从公开资料页直接开聊：只知道 user_id，不需要对方手机号。"""
+    user = _require_user(request)
+    _need_db()
+    if int(body.user_id) == int(user["id"]):
+        raise HTTPException(status_code=400, detail="不能和自己聊天")
+    peer = data_layer.public_profile(int(body.user_id), user["id"])
+    if not peer:
+        raise HTTPException(status_code=404, detail="这个人不存在")
+    conv = data_layer.open_conversation(user["id"], int(body.user_id))
+    if not conv:
+        raise HTTPException(status_code=500, detail="会话创建失败")
+    return {"ok": True, "chat": {
+        "id": conv["id"],
+        "kind": "direct",
+        "peer": {"id": int(body.user_id), "nickname": peer.get("nickname"),
+                 "phone_masked": peer.get("phone_masked"), "avatar_at": peer.get("avatar_at")},
+    }}
+
+
+
+class GroupTitleBody(BaseModel):
+    title: str = Field(min_length=1, max_length=40)
+
+
+class GroupMembersBody(BaseModel):
+    member_phones: list[str] = []
+
+
+class GroupNoticeBody(BaseModel):
+    notice: str = Field(default="", max_length=200)
+
+
+@app.get("/api/chats/{chat_id}/reads")
+def api_chat_reads(chat_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    r = data_layer.chat_reads(chat_id, user["id"])
+    if not r:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    return {"ok": True, **r}
+
+
+@app.patch("/api/chats/{chat_id}/notice")
+def api_chat_notice(chat_id: int, body: GroupNoticeBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    if not data_layer.set_group_notice(chat_id, user["id"], body.notice):
+        raise HTTPException(status_code=403, detail="只有群主能改群公告")
+    return {"ok": True}
+
+
+@app.post("/api/admin/media/cleanup")
+def api_admin_media_cleanup(request: Request, days: int = 7, apply: int = 0):
+    """给 Render cron 用：清理没有被任何消息引用的聊天媒体。"""
+    _require_admin(request)
+    if not (data_layer and data_layer.enabled()):
+        raise HTTPException(status_code=503, detail="数据库没连上")
+    n = data_layer.cleanup_orphan_media(days=max(0, days), do_delete=bool(apply))
+    return {"ok": True, "deleted" if apply else "candidates": n, "days": days}
+
+@app.get("/api/chats/{chat_id}/info")
+def api_chat_group_info(chat_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    info = data_layer.group_info(chat_id, user["id"])
+    if not info:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    return {"ok": True, "chat": info}
+
+
+@app.patch("/api/chats/{chat_id}")
+def api_chat_rename(chat_id: int, body: GroupTitleBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    if not data_layer.rename_group(chat_id, user["id"], body.title.strip()):
+        raise HTTPException(status_code=403, detail="只有群主能改群名")
+    return {"ok": True}
+
+
+@app.post("/api/chats/{chat_id}/members")
+def api_chat_add_members(chat_id: int, body: GroupMembersBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    found = data_layer.find_users_by_phones(body.member_phones)
+    if not found:
+        raise HTTPException(status_code=404, detail="这些手机号里没有已注册的人")
+    added = data_layer.add_group_members(chat_id, user["id"], [int(x["id"]) for x in found])
+    if added is None:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    return {"ok": True, "added": added}
+
+
+@app.delete("/api/chats/{chat_id}/members/{user_id}")
+def api_chat_remove_member(chat_id: int, user_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    r = data_layer.remove_group_member(chat_id, user["id"], user_id)
+    if r is None:
+        raise HTTPException(status_code=403, detail="只有群主能移除成员")
+    if not r.get("removed"):
+        raise HTTPException(status_code=404, detail="这个人已经不在群里")
+    return {"ok": True, **r}
+
+
+@app.post("/api/chats/{chat_id}/leave")
+def api_chat_leave(chat_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    r = data_layer.remove_group_member(chat_id, user["id"], user["id"])
+    if r is None:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    if not r.get("removed"):
+        raise HTTPException(status_code=404, detail="你本来就不在群里")
+    return {"ok": True, **r}
+
+
+@app.delete("/api/chats/{chat_id}/messages/{message_id}")
+def api_chat_recall(chat_id: int, message_id: int, request: Request):
+    user = _require_user(request)
+    _need_db()
+    status = data_layer.recall_message(message_id, user["id"])
+    if status == "gone":
+        raise HTTPException(status_code=404, detail="消息不在了")
+    if status == "denied":
+        raise HTTPException(status_code=403, detail="只能撤回自己两分钟内的消息")
+    return {"ok": True}
+
+
+@app.post("/api/chats/group")
+def api_chat_group(body: GroupBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    found = data_layer.find_users_by_phones(body.member_phones)
+    ids = [int(x["id"]) for x in found]
+    if len(ids) < 1:
+        raise HTTPException(status_code=404, detail="这些手机号里没有已注册的人")
+    title = (body.title or "").strip()
+    if not title:
+        names = [(x.get("nickname") or "用户") for x in found][:3]
+        me_name = user.get("nickname") or "我"
+        title = "、".join([me_name] + names) + " 的群聊"
+    conv = data_layer.create_group(user["id"], title[:40], ids)
+    if not conv:
+        raise HTTPException(status_code=400, detail="建群失败：至少要有一个人跟你一起")
+    return {"ok": True, "chat": {**conv, "display_name": title}}
+
+
+@app.post("/api/chats/{chat_id}/media")
+def api_chat_media_upload(chat_id: int, body: ChatMediaBody, request: Request):
+    user = _require_user(request)
+    _need_db()
+    if body.kind == "image":
+        jpeg, w, h = _decode_photo(body.data, max_side=1280)
+        row = data_layer.add_chat_media(chat_id, user["id"], "image", "image/jpeg",
+                                        jpeg, w, h, None)
+    elif body.kind == "voice":
+        blob, mime = _decode_voice(body.data, body.mime)
+        row = data_layer.add_chat_media(chat_id, user["id"], "voice", mime, blob,
+                                        None, None, max(0, int(body.duration_ms or 0)))
+    else:
+        raise HTTPException(status_code=400, detail="kind 只能是 image 或 voice")
+    if not row:
+        raise HTTPException(status_code=403, detail="你不在这个会话里")
+    return {"ok": True, "media": row}
+
+
+@app.get("/api/chat-media/{media_id}")
+def api_chat_media(media_id: int, request: Request, t: str = ""):
+    user = _user_soft(request, t)
+    if not user:
+        raise HTTPException(status_code=401, detail="先登录")
+    if not (data_layer and data_layer.enabled()):
+        raise HTTPException(status_code=503, detail="数据库没连上")
+    row = data_layer.get_chat_media(media_id, user["id"])
+    if not row:
+        raise HTTPException(status_code=404, detail="没有这张图，或者你不在这个会话里")
+    data = row.get("bytes")
+    if isinstance(data, memoryview):
+        data = data.tobytes()
+    return Response(content=data, media_type=row.get("mime") or "application/octet-stream",
+                    headers={"Cache-Control": "private, max-age=86400",
+                             "Content-Disposition": "inline"})
 
 
 # ---------------- 系统通知 ----------------
@@ -3178,7 +3523,7 @@ def sales_submit_listing(listing_id: int, request: Request):
     return {"ok": True, "message": "已提交审核，一般当天处理。"}
 
 
-def _decode_photo(data_url: str) -> tuple[bytes, int, int]:
+def _decode_photo(data_url: str, max_side: int = 1280) -> tuple[bytes, int, int]:
     """把 dataURL / base64 解成统一 JPEG：去 EXIF、限宽 1280、压到 800KB 以内。
 
     为什么在服务端做：客户端可以伪造任何尺寸；照片里也可能带手机定位 EXIF。
@@ -3206,8 +3551,8 @@ def _decode_photo(data_url: str) -> tuple[bytes, int, int]:
         im = im.convert("RGB")
     except Exception:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="这不是一张能打开的图片")
-    if max(im.size) > 1280:
-        im.thumbnail((1280, 1280), Image.LANCZOS)
+    if max(im.size) > max_side:
+        im.thumbnail((max_side, max_side), Image.LANCZOS)
     out = io.BytesIO()
     quality = 82
     while True:
@@ -3218,6 +3563,30 @@ def _decode_photo(data_url: str) -> tuple[bytes, int, int]:
             break
         quality -= 8
     return out.getvalue(), im.width, im.height
+
+_ALLOWED_AUDIO = ("audio/webm", "audio/mp4", "audio/ogg", "audio/mpeg", "audio/wav", "audio/x-wav")
+
+
+def _decode_voice(data_url: str, mime_hint: str = "") -> tuple[bytes, str]:
+    """语音：只收浏览器能录的几种格式，单条上限 2MB（约 2 分钟）。"""
+    raw = (data_url or "").strip()
+    mime = (mime_hint or "").strip().lower()
+    if raw.startswith("data:"):
+        head, _, raw = raw.partition(",")
+        if not mime:
+            mime = head[5:].split(";")[0].strip().lower()
+    if mime not in _ALLOWED_AUDIO:
+        mime = "audio/webm"
+    try:
+        blob = base64.b64decode(raw, validate=True)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="语音解码失败")
+    if len(blob) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="语音太长了，控制在 2 分钟以内")
+    if len(blob) < 100:
+        raise HTTPException(status_code=400, detail="这段语音是空的")
+    return blob, mime
+
 
 
 @app.post("/api/sales/listings/{listing_id}/photos")
