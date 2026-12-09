@@ -632,6 +632,44 @@ CREATE INDEX IF NOT EXISTS idx_chat_media_conv ON app_chat_media (conversation_i
 ALTER TABLE app_chat_media ADD COLUMN IF NOT EXISTS object_key TEXT;
 ALTER TABLE app_chat_media ADD COLUMN IF NOT EXISTS size_bytes BIGINT;
 ALTER TABLE app_chat_media ALTER COLUMN bytes DROP NOT NULL;
+CREATE TABLE IF NOT EXISTS app_rent_listings (
+    id            BIGSERIAL PRIMARY KEY,
+    city_code     TEXT NOT NULL,
+    rent_id       TEXT NOT NULL,
+    source_platform TEXT,
+    community     TEXT,
+    title         TEXT,
+    district_text TEXT,
+    block         TEXT,
+    address       TEXT,
+    bedrooms      INT,
+    living_rooms  INT,
+    bathrooms     INT,
+    area_sqm      NUMERIC,
+    orientation   TEXT,
+    floor_info    TEXT,
+    rent_month    NUMERIC,
+    rent_type     TEXT,
+    tags          TEXT[],
+    facilities    TEXT,
+    commute       TEXT,
+    image_key     TEXT,
+    url           TEXT,
+    captured_at   DATE,
+    price_suspect BOOLEAN DEFAULT false,
+    lat           DOUBLE PRECISION,
+    lng           DOUBLE PRECISION,
+    geom          GEOGRAPHY(Point, 4326),
+    status        TEXT NOT NULL DEFAULT 'active',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (city_code, rent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rent_city_price
+    ON app_rent_listings (city_code, status, rent_month);
+CREATE INDEX IF NOT EXISTS idx_rent_city_district
+    ON app_rent_listings (city_code, district_text);
+
 CREATE TABLE IF NOT EXISTS app_user_records (
     id         BIGSERIAL PRIMARY KEY,
     user_id    BIGINT NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
@@ -2138,6 +2176,122 @@ def get_chat_media(media_id: int, user_id: int) -> dict | None:
 
 
 # ---------------- 个人资料 / 头像 ----------------
+# ---------------- 租房 ----------------
+def rent_facets(city_code: str = "450100") -> dict:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT district_text AS name, count(*)::int AS n,
+                           round(avg(rent_month))::int AS avg_rent
+                      FROM app_rent_listings
+                     WHERE city_code=%s AND status='active' AND district_text <> ''
+                     GROUP BY district_text ORDER BY n DESC
+                """, (city_code,))
+                districts = [dict(r) for r in cur.fetchall()]
+                cur.execute("""
+                    SELECT rent_type AS name, count(*)::int AS n
+                      FROM app_rent_listings
+                     WHERE city_code=%s AND status='active' AND rent_type <> ''
+                     GROUP BY rent_type ORDER BY n DESC
+                """, (city_code,))
+                types = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT count(*)::int, min(rent_month)::int, max(rent_month)::int "
+                            "FROM app_rent_listings WHERE city_code=%s AND status='active'",
+                            (city_code,))
+                row = cur.fetchone()
+                return {"districts": districts, "rent_types": types,
+                        "total": int(row["count"]), "min_rent": row["min"],
+                        "max_rent": row["max"]}
+    finally:
+        conn.close()
+
+
+def list_rent(city_code: str = "450100", districts: str = "", min_rent: float = 0,
+              max_rent: float = 0, rooms: str = "", rent_type: str = "", q: str = "",
+              sort: str = "default", limit: int = 20, offset: int = 0) -> dict:
+    where = ["city_code = %(city)s", "status = 'active'"]
+    params: dict = {"city": city_code, "limit": max(1, min(int(limit or 20), 60)),
+                    "offset": max(0, int(offset or 0))}
+    ds = [x.strip() for x in str(districts or "").split(",") if x.strip()]
+    if ds:
+        where.append("district_text = ANY(%(ds)s)")
+        params["ds"] = ds
+    if min_rent and float(min_rent) > 0:
+        where.append("rent_month >= %(minr)s")
+        params["minr"] = float(min_rent)
+    if max_rent and float(max_rent) > 0:
+        where.append("rent_month <= %(maxr)s")
+        params["maxr"] = float(max_rent)
+    rs = [int(x) for x in str(rooms or "").split(",") if str(x).strip().isdigit()]
+    if rs:
+        where.append("bedrooms = ANY(%(rs)s)")
+        params["rs"] = rs
+    if rent_type:
+        where.append("rent_type = %(rt)s")
+        params["rt"] = rent_type
+    if q:
+        where.append("(community ILIKE %(q)s OR title ILIKE %(q)s OR block ILIKE %(q)s)")
+        params["q"] = "%" + str(q).strip() + "%"
+    order = {
+        "priceAsc": "rent_month ASC NULLS LAST, id DESC",
+        "priceDesc": "rent_month DESC NULLS LAST, id DESC",
+        "areaDesc": "area_sqm DESC NULLS LAST, id DESC",
+        "default": "COALESCE(price_suspect,false) ASC, captured_at DESC NULLS LAST, id DESC",
+    }.get(sort, "COALESCE(price_suspect,false) ASC, captured_at DESC NULLS LAST, id DESC")
+    wsql = " AND ".join(where)
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(f"SELECT count(*)::int AS n FROM app_rent_listings WHERE {wsql}", params)
+                total = int(cur.fetchone()["n"])
+                cur.execute(f"""
+                    SELECT id, rent_id, source_platform, community, title, district_text,
+                           block, address, bedrooms, living_rooms, bathrooms, area_sqm,
+                           orientation, floor_info, rent_month, rent_type, tags,
+                           facilities, commute, image_key, url, captured_at,
+                           COALESCE(price_suspect,false) AS price_suspect,
+                           lat, lng
+                      FROM app_rent_listings WHERE {wsql}
+                     ORDER BY {order}
+                     LIMIT %(limit)s OFFSET %(offset)s
+                """, params)
+                items = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    if d.get("area_sqm") is not None:
+                        d["area_sqm"] = float(d["area_sqm"])
+                    if d.get("rent_month") is not None:
+                        d["rent_month"] = float(d["rent_month"])
+                    items.append(d)
+                return {"items": items, "total": total}
+    finally:
+        conn.close()
+
+
+def get_rent(rid: int) -> dict | None:
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM app_rent_listings WHERE id=%s", (int(rid),))
+                r = cur.fetchone()
+                if not r:
+                    return None
+                d = dict(r)
+                for k in ("area_sqm", "rent_month"):
+                    if d.get(k) is not None:
+                        d[k] = float(d[k])
+                return d
+    finally:
+        conn.close()
+
+
 def public_profile(user_id: int, viewer_id: int = 0) -> dict | None:
     conn = _connect()
     try:
@@ -2405,9 +2559,11 @@ def unread_total(user_id: int) -> dict:
 # 注意：接口层只查 status='active'；销售/后台用自己的查询，别混。
 # =====================================================================
 def search_listings(where: str, params: dict, sort: str = "default",
-                    limit: int = 20, offset: int = 0) -> list[dict]:
+                    limit: int = 20, offset: int = 0,
+                    work: tuple[float, float] | None = None,
+                    budget_wan: float = 0) -> list[dict]:
     import listings_search
-    return _query(listings_search.search_sql(where, sort, limit, offset), params)
+    return _query(listings_search.search_sql(where, sort, limit, offset, work, budget_wan), params)
 
 
 def count_listings(where: str, params: dict) -> int:

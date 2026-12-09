@@ -124,7 +124,7 @@ logging.basicConfig(
 SIM_TOTAL_YEARS = 30
 RENT_CANDIDATES = list(range(0, 21))  # 完整保留 0 到 20 年
 LOAN_CANDIDATES = list(range(5, 31))  # 完整保留 5 到 30 年
-RENT_LEVELS_FOR_ABSOLUTE = [1200, 1500, 1800, 2200, 2600, 3000, 3500, 4000]
+RENT_LEVELS_FOR_ABSOLUTE = [0, 1200, 1500, 1800, 2200, 2600, 3000, 3500, 4000]
 DOWN_STRATEGIES = ["min", "balanced", "max"]  # 新增：首付策略（最低、折中、倾尽全力）
 
 TOP_N = 20
@@ -489,7 +489,7 @@ class SimulationRequest(BaseModel):
     provident_loan_cap_wan: float = Field(ge=0, default=60.0)
     annual_inflation_pct: float = Field(ge=0, default=2.5)
 
-    rent_monthly_base: float = Field(gt=0, default=1800)
+    rent_monthly_base: float = Field(ge=0, default=1800)
     invest_annual_yield_pct: float = Field(ge=0)
     rent_inflation_year_pct: float = Field(ge=0)
 
@@ -1348,6 +1348,8 @@ class HousingFinanceEngine:
             "comfort_spatial": round(comfort_spatial_life, 2),
             "rent_comfort_spatial": round(rent_comfort_spatial, 2),
             "commute_lifecycle": round(commute_life, 2),
+            # 通勤效率：0~100，租房期/买房后按月份加权；和"时间效率（多久买完）"分开
+            "commute_efficiency": round(commute_life, 2),
             "risk_score": round(100.0 - adapt_score, 2),
             "adapt_score": round(adapt_score, 2),
             "comfort_score": round(comfort_score, 2),
@@ -3091,6 +3093,33 @@ def api_admin_media_migrate(request: Request, limit: int = 100, apply: int = 0):
         limit=max(1, min(500, limit)), do_migrate=bool(apply))}
 
 
+@app.get("/api/rent/listings")
+def api_rent_listings(city_code: str = "450100", districts: str = "",
+                      min_rent: float = 0, max_rent: float = 0, rooms: str = "",
+                      rent_type: str = "", q: str = "", sort: str = "default",
+                      limit: int = 20, offset: int = 0):
+    _need_db()
+    return {"ok": True, **data_layer.list_rent(
+        city_code=city_code, districts=districts, min_rent=min_rent,
+        max_rent=max_rent, rooms=rooms, rent_type=rent_type, q=q,
+        sort=sort, limit=limit, offset=offset)}
+
+
+@app.get("/api/rent/facets")
+def api_rent_facets(city_code: str = "450100"):
+    _need_db()
+    return {"ok": True, "data": data_layer.rent_facets(city_code)}
+
+
+@app.get("/api/rent/listings/{rid}")
+def api_rent_detail(rid: int):
+    _need_db()
+    item = data_layer.get_rent(rid)
+    if not item:
+        raise HTTPException(status_code=404, detail="这套租房不在了")
+    return {"ok": True, "item": item}
+
+
 @app.post("/api/admin/media/cleanup")
 def api_admin_media_cleanup(request: Request, days: int = 7, apply: int = 0):
     """给 Render cron 用：清理没有被任何消息引用的聊天媒体。"""
@@ -3297,12 +3326,19 @@ def api_listings_search(
     offset: int = 0,
     limit: int = 20,
     with_facets: bool = True,
+    work_lat: Optional[float] = None,
+    work_lng: Optional[float] = None,
+    budget_wan: float = 0,
 ):
-    """筛选下推：区域/板块/价格/单价/面积/居室/关键词 + 排序 + 分页 + 聚合。"""
+    """筛选下推：区域/板块/价格/单价/面积/居室/关键词 + 排序 + 分页 + 聚合。
+
+    sort=recommend 时用工作点算通勤 + 离线 POI + 预算匹配，按推荐分排序。
+    """
     if ls is None or not (data_layer and data_layer.enabled()):
         return {"ok": False, "reason": "no_db", "items": [], "total": 0,
                 "message": "数据库没连上，房源列表暂时不可用（这不是没有房子）。"}
-    sort_key = sort if sort in ls.SORTABLE else "default"
+    has_work = work_lat is not None and work_lng is not None
+    sort_key = sort if (sort in ls.SORTABLE and (sort != "recommend" or has_work)) else "default"
     offset = max(0, int(offset or 0))
     limit = max(1, min(int(limit or 20), ls.MAX_LIMIT))
     cache_key = "search|" + json.dumps({
@@ -3310,7 +3346,7 @@ def api_listings_search(
         "p": [min_price_wan, max_price_wan], "u": [min_unit_price, max_unit_price],
         "a": [min_area, max_area], "r": rooms, "rg": rooms_gte,
         "h": house_type, "q": q, "s": sort_key, "o": offset, "l": limit,
-        "f": bool(with_facets),
+        "f": bool(with_facets), "w": [work_lat, work_lng], "b": budget_wan,
     }, ensure_ascii=False, sort_keys=True)
     cached = _cache_get(cache_key)
     if cached is not None:
@@ -3323,7 +3359,22 @@ def api_listings_search(
                        house_type=house_type, q=q)
     where, params = ls.build_where(districts=districts, blocks=blocks, **base_kwargs)
     try:
-        rows = data_layer.search_listings(where, params, sort_key, limit, offset)
+        rows = data_layer.search_listings(
+            where, params, sort_key, limit, offset,
+            work=(work_lat, work_lng) if has_work else None,
+            budget_wan=budget_wan,
+        )
+        if sort_key == "recommend":
+            for r in rows:
+                sc = r.get("rec_score")
+                if sc is None:
+                    continue
+                sc = float(sc)
+                r["rec_score"] = round(sc, 1)
+                r["rec_stars"] = round(max(0.0, min(5.0, sc / 20.0)), 1)
+                r["rec_tier"] = ("Top0" if sc >= 85 else
+                                 "Top1" if sc >= 75 else
+                                 "Top2" if sc >= 65 else "Top3")
         # 列表 SQL 自带 count(*) OVER()，不用第二条查询；空结果时才补一次 count
         total = int(rows[0]["total_count"]) if rows else data_layer.count_listings(where, params)
         facets = {"districts": [], "blocks": []}
