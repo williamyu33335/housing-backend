@@ -3338,6 +3338,10 @@ def api_listings_search(
         return {"ok": False, "reason": "no_db", "items": [], "total": 0,
                 "message": "数据库没连上，房源列表暂时不可用（这不是没有房子）。"}
     has_work = work_lat is not None and work_lng is not None
+    # 推荐排序没给工作点时，用城市中心兜底，保证 Top 分层一定出得来
+    if sort == "recommend" and not has_work:
+        work_lat, work_lng = (25.274, 110.290) if city_code == "450300" else (22.817, 108.366)
+        has_work = True
     sort_key = sort if (sort in ls.SORTABLE and (sort != "recommend" or has_work)) else "default"
     offset = max(0, int(offset or 0))
     limit = max(1, min(int(limit or 20), ls.MAX_LIMIT))
