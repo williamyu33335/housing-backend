@@ -2292,6 +2292,23 @@ def get_rent(rid: int) -> dict | None:
         conn.close()
 
 
+def platform_contact_user() -> dict | None:
+    """平台兜底客服：优先 role=admin，其次 id=1。用于没有经纪人的采集房源。"""
+    conn = _connect()
+    try:
+        with conn:
+            _ensure_auth(conn)
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT id, nickname FROM app_users WHERE role='admin' ORDER BY id LIMIT 1")
+                r = cur.fetchone()
+                if not r:
+                    cur.execute("SELECT id, nickname FROM app_users ORDER BY id LIMIT 1")
+                    r = cur.fetchone()
+                return {"id": int(r["id"]), "nickname": r.get("nickname") or "平台顾问"} if r else None
+    finally:
+        conn.close()
+
+
 def public_profile(user_id: int, viewer_id: int = 0) -> dict | None:
     conn = _connect()
     try:

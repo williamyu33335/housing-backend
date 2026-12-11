@@ -3498,8 +3498,15 @@ def api_listing_contact(listing_id: int, request: Request):
     if not row or row.get("status") != "active":
         raise HTTPException(status_code=404, detail="这套房不在了")
     agent_id = row.get("agent_id")
+    peer_name = row.get("agent_name") or "经纪人"
+    peer_company = row.get("agent_company") or ""
     if not agent_id:
-        raise HTTPException(status_code=400, detail="这套房暂时没有经纪人在线，可以在「消息」里给平台留言")
+        platform = data_layer.platform_contact_user()
+        if not platform:
+            raise HTTPException(status_code=503, detail="平台客服还没配置")
+        agent_id = platform["id"]
+        peer_name = platform.get("nickname") or "平台顾问"
+        peer_company = "经纬置业 · 平台顾问"
     if int(agent_id) == int(user["id"]):
         raise HTTPException(status_code=400, detail="这是你自己发布的房源")
     conv = data_layer.open_conversation(user["id"], int(agent_id))
@@ -3508,13 +3515,13 @@ def api_listing_contact(listing_id: int, request: Request):
     # 让经纪人收到一条系统通知：聊天不点开也能知道有人来问
     try:
         data_layer.add_notification(
-            int(agent_id), "有人咨询你的房源",
-            "买家对「" + str(row.get("community") or "这套房") + "」发起了咨询，去「消息」里回复。")
+            int(agent_id), "有人咨询房源",
+            "用户对「" + str(row.get("community") or "这套房") + "」发起了咨询，去「消息」里回复。")
     except Exception:  # noqa: BLE001
         pass
     return {"ok": True, "chat_id": conv["id"],
-            "peer": {"id": int(agent_id), "nickname": row.get("agent_name") or "经纪人",
-                     "company": row.get("agent_company") or ""},
+            "peer": {"id": int(agent_id), "nickname": peer_name,
+                     "company": peer_company},
             "hint": "发第一条消息时把小区和总价写上，经纪人回得更快。"}
 
 
