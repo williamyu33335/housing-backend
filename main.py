@@ -3370,15 +3370,23 @@ def api_listings_search(
         )
         if sort_key == "recommend":
             for r in rows:
-                sc = r.get("rec_score")
+                sc = r.get("rec_index")
                 if sc is None:
                     continue
                 sc = float(sc)
-                r["rec_score"] = round(sc, 1)
+                r["rec_index"] = round(sc, 1)
+                r["rec_score"] = r["rec_index"]  # 兼容旧字段
                 r["rec_stars"] = round(max(0.0, min(5.0, sc / 20.0)), 1)
-                r["rec_tier"] = ("Top0" if sc >= 85 else
-                                 "Top1" if sc >= 75 else
-                                 "Top2" if sc >= 65 else "Top3")
+                total = int(r.get("rec_count") or 0)
+                rank = int(r.get("rec_rank") or 0)
+                pct = ((rank - 1) / total) if total > 0 else 0.0
+                # 金字塔六档：越往下人越多
+                tier = 5
+                for i, edge in enumerate((0.02, 0.07, 0.17, 0.35, 0.60)):
+                    if pct < edge:
+                        tier = i
+                        break
+                r["rec_tier"] = "Top" + str(tier)
         # 列表 SQL 自带 count(*) OVER()，不用第二条查询；空结果时才补一次 count
         total = int(rows[0]["total_count"]) if rows else data_layer.count_listings(where, params)
         facets = {"districts": [], "blocks": []}

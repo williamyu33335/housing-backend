@@ -204,7 +204,6 @@ def search_sql(where: str, sort: str = "default", limit: int = 20, offset: int =
     order = SORTABLE.get(sort or "default", SORTABLE["default"])
     limit = max(1, min(int(limit or 20), MAX_LIMIT))
     offset = max(0, int(offset or 0))
-    extra = ""
     if sort == "recommend" and work:
         lat, lng = float(work[0]), float(work[1])
         budget = float(budget_wan or 0)
@@ -212,20 +211,34 @@ def search_sql(where: str, sort: str = "default", limit: int = 20, offset: int =
             f"GREATEST(0, 100 - ABS(l.total_price / 10000.0 - {budget}) / NULLIF({budget}, 0) * 100)"
             if budget > 0 else "60"
         )
-        extra = f""",
-          (0.45 * COALESCE((a.scores->>'commute')::float, 50)
-           + 0.35 * GREATEST(0, 100 - (
-               COALESCE(6371.0 * acos(LEAST(1.0,
-                   cos(radians(l.lat)) * cos(radians({lat})) *
-                   cos(radians(l.lng) - radians({lng})) +
-                   sin(radians(l.lat)) * sin(radians({lat}))
-               )), 30.0)
-             ) * 2.0)
-           + 0.20 * ({budget_expr})
-          )::numeric(6,2) AS rec_score"""
-        order = "rec_score DESC NULLS LAST, l.id DESC"
+        objective = "COALESCE((a.scores->>'commute')::float, 50)"
+        commute = (
+            f"GREATEST(0, 100 - ("
+            f"COALESCE(6371.0 * acos(LEAST(1.0,"
+            f"cos(radians(l.lat)) * cos(radians({lat})) *"
+            f"cos(radians(l.lng) - radians({lng})) +"
+            f"sin(radians(l.lat)) * sin(radians({lat}))"
+            f")), 30.0)) * 2.0)"
+        )
+        rec_index = f"(0.55 * {objective} + 0.30 * {commute} + 0.15 * ({budget_expr}))::numeric(6,2)"
+        inner = f"""
+            SELECT {SELECT_COLS},
+                   {objective} AS objective_score,
+                   {rec_index} AS rec_index
+            {BASE_FROM}
+            LEFT JOIN app_agents ag ON ag.user_id = l.agent_id
+            WHERE {where}
+        """
+        return f"""
+            SELECT q.*,
+                   row_number() OVER (ORDER BY q.rec_index DESC, q.id DESC) AS rec_rank,
+                   count(*) OVER () AS rec_count
+              FROM ({inner}) q
+             ORDER BY q.rec_index DESC, q.id DESC
+             LIMIT {limit} OFFSET {offset}
+        """
     return f"""
-        SELECT {SELECT_COLS}{extra}
+        SELECT {SELECT_COLS}
         {BASE_FROM}
         LEFT JOIN app_agents ag ON ag.user_id = l.agent_id
         WHERE {where}
